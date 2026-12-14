@@ -1,5 +1,6 @@
 // SILENT HILL 2 (2024, GOG) settings for the game-agnostic runtime (see framework/runtime/game.h).
 #include "game.h"
+#include <dlfcn.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <stdio.h>
@@ -47,6 +48,60 @@ __attribute__((constructor)) static void raise_file_limit(void) {
 __attribute__((constructor)) static void no_window_restoring(void) {
     CFPreferencesSetAppValue(CFSTR("ApplePersistenceIgnoreState"), kCFBooleanTrue, kCFPreferencesCurrentApplication);
     CFPreferencesSetAppValue(CFSTR("NSQuitAlwaysKeepsWindows"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+}
+
+// Automatically loads bundled pikandchute/fsr4-native-macos on macOS 26+ (falls back silently to stock MetalFX on macOS 15-25).
+// Preserves rn_draw.m's mfx_sanitize_* dark-edge guards and rn_viewport.m's MTLFXFrameInterpolator.
+__attribute__((constructor)) static void maybe_load_fsr4(void) {
+    const char *opt_out = getenv("SH2_FSR4");
+    if (opt_out && atoi(opt_out) == 0) return;
+    if (getenv("DYLD_INSERT_LIBRARIES")) return;
+    if (__builtin_available(macOS 26.0, *)) {
+    } else {
+        return;
+    }
+
+    char exe[PATH_MAX], contents[PATH_MAX], hook[PATH_MAX], root[PATH_MAX], assets[PATH_MAX];
+    const char *resolved_hook = NULL;
+    uint32_t n = sizeof exe;
+    if (_NSGetExecutablePath(exe, &n) == 0) {
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0; // Contents/MacOS
+            slash = strrchr(exe, '/');
+            if (slash) {
+                *slash = 0; // Contents
+                snprintf(contents, sizeof contents, "%s", exe);
+                snprintf(hook, sizeof hook, "%s/Frameworks/libfsr4hook.dylib", contents);
+                if (access(hook, R_OK) == 0) {
+                    resolved_hook = hook;
+                    snprintf(root, sizeof root, "%s/Resources/FSR4", contents);
+                    snprintf(assets, sizeof assets, "%s/Resources/FSR4/BottleRuntime", contents);
+                    setenv("FSR4_ROOT", root, 0);
+                    setenv("FSR4_BOTTLE_ASSETS", assets, 0);
+                }
+            }
+        }
+    }
+
+    if (!resolved_hook) {
+        const char *home = getenv("HOME");
+        if (!home) return;
+        snprintf(hook, sizeof hook,
+                 "%s/Library/Application Support/fsr4-native-macos/dist/crossover/D3DMetal.framework/Versions/A/libfsr4hook.dylib",
+                 home);
+        if (access(hook, R_OK) != 0) return;
+        resolved_hook = hook;
+        snprintf(root, sizeof root, "%s/Library/Application Support/fsr4-native-macos", home);
+        snprintf(assets, sizeof assets, "%s/BottleRuntime", root);
+        setenv("FSR4_ROOT", root, 0);
+        setenv("FSR4_BOTTLE_ASSETS", assets, 0);
+    }
+
+    setenv("FSR4_REPLACE", "1", 0);
+    if (!dlopen(resolved_hook, RTLD_NOW | RTLD_GLOBAL)) {
+        fprintf(stderr, "[sh2-recomp] FSR4 dlopen failed (falling back to MetalFX): %s\n", dlerror());
+    }
 }
 
 // Unreal's Windows splash screen decodes its image with WIC (COM) on a thread of its own and does not check that the

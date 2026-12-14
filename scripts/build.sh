@@ -81,6 +81,34 @@ printf '%s\n' "$GAME" > "$HOME/Library/Application Support/sh2-recomp/game-dir.t
 step 6 "Packaging the app"
 make -s app
 make -s pack-image
+
+# Bundle pikandchute/fsr4-native-macos (libfsr4hook.dylib + runtime assets) into the app bundle
+# so macOS 26+ uses native FSR 4 automatically, while macOS 15-25 falls back to stock MetalFX.
+APP_OUT="$ROOT/build/SILENT HILL 2.app"
+FSR4_CACHE="$ROOT/build/fsr4-cache"
+if [[ "${SH2_BUNDLE_FSR4:-1}" == "1" ]]; then
+    FSR4_HOOK_LOCAL="$HOME/Library/Application Support/fsr4-native-macos/dist/crossover/D3DMetal.framework/Versions/A/libfsr4hook.dylib"
+    FSR4_ASSETS_LOCAL="$HOME/Library/Application Support/fsr4-native-macos/BottleRuntime"
+    if [[ ! -f "$FSR4_HOOK_LOCAL" || ! -d "$FSR4_ASSETS_LOCAL" ]]; then
+        mkdir -p "$FSR4_CACHE"
+        FSR4_URL=$(curl -fsSL "https://api.github.com/repos/pikandchute/fsr4-native-macos/releases/latest" \
+            | python3 -c 'import sys,json; a=json.load(sys.stdin).get("assets",[]); print(next((x["browser_download_url"] for x in a if x["name"].startswith("FSR4-Mac-") and x["name"].endswith(".zip")), ""))' 2>/dev/null || true)
+        if [[ -n "$FSR4_URL" ]]; then
+            curl -fsSL "$FSR4_URL" -o "$FSR4_CACHE/fsr4.zip" && ditto -x -k "$FSR4_CACHE/fsr4.zip" "$FSR4_CACHE/unpacked" || true
+            FSR4_APP=$(find "$FSR4_CACHE/unpacked" -maxdepth 2 -name "FSR4Mac.app" -type d | head -n 1 || true)
+            if [[ -n "$FSR4_APP" ]]; then
+                FSR4_HOOK_LOCAL="$FSR4_APP/Contents/Resources/CrossOver/libfsr4hook.dylib"
+                FSR4_ASSETS_LOCAL="$FSR4_APP/Contents/Resources/NativeRuntime"
+            fi
+        fi
+    fi
+    if [[ -f "$FSR4_HOOK_LOCAL" && -d "$FSR4_ASSETS_LOCAL" ]]; then
+        mkdir -p "$APP_OUT/Contents/Frameworks" "$APP_OUT/Contents/Resources/FSR4/BottleRuntime"
+        cp -f "$FSR4_HOOK_LOCAL" "$APP_OUT/Contents/Frameworks/libfsr4hook.dylib"
+        codesign --force --sign - "$APP_OUT/Contents/Frameworks/libfsr4hook.dylib" >/dev/null 2>&1 || true
+        cp -R "$FSR4_ASSETS_LOCAL/." "$APP_OUT/Contents/Resources/FSR4/BottleRuntime/"
+    fi
+fi
 if [[ "${SH2_NO_INSTALL:-0}" != "1" ]]; then
     DEST="/Applications/SILENT HILL 2.app"
     rm -rf "$DEST"

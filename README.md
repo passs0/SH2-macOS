@@ -23,7 +23,7 @@
 
 - **GOG `1.0.10` ready:** Remapped for the GOG Windows build (`79785`) with Steam checks removed, launching straight into an offline account without a sign-in prompt.
 - **Native arm64 and Metal:** Unreal Engine 5.1 and the game code run natively on Apple Silicon with the game's own lighting, shadows and **true HDR10/EDR** (Rec. 2020 PQ output, without the washed-out colors typical of Wine HDR).
-- **MetalFX upscaling and frame generation:** Apple's temporal scaler stands in for DLSS, and MetalFX frame interpolation doubles the output frame rate on macOS 26+.
+- **MetalFX & built-in FSR 4 upscaling + frame generation:** Apple's MetalFX temporal scaler stands in for DLSS, and MetalFX frame interpolation doubles the output frame rate on macOS 26+. `pikandchute/fsr4-native-macos` (`libfsr4hook.dylib` + runtime assets) is bundled directly inside `SILENT HILL 2.app` and activates automatically on macOS 26+, falling back silently to stock MetalFX on macOS 15+.
 - **No white outlines on dark edges:** The game's sharpening filter takes pixels next to pure black below zero, and Metal turned the resulting NaN into white where D3D stores black. Pixel shaders are now guarded against it.
 - **Caches that stay small:** Converted shaders and Metal pipelines are cached under `~/Library/Caches/sh2-recomp`, by version; the caches of older versions are removed at start-up.
 - **Controller and audio fixes:** DualSense and DualShock touchpad clicks open the inventory, and a macOS audio start-up crash is fixed.

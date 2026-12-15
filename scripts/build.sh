@@ -43,7 +43,14 @@ fi
 if [[ -n "$SETUP_EXE" ]]; then
     EXTRACTED="$HOME/Games/SILENT HILL 2"
     if [[ ! -f "$EXTRACTED/$EXE_REL" ]]; then
-        command -v innoextract >/dev/null 2>&1 || die "'innoextract' is required to extract $(basename "$SETUP_EXE"). Install it with: brew install innoextract"
+        if ! command -v innoextract >/dev/null 2>&1; then
+            if command -v brew >/dev/null 2>&1; then
+                echo "==> Installing innoextract via Homebrew"
+                brew install innoextract
+            else
+                die "'innoextract' is required to extract $(basename "$SETUP_EXE"). Install Homebrew and run: brew install innoextract"
+            fi
+        fi
         echo "==> Extracting GOG installer to $EXTRACTED (this takes a few minutes)"
         TMP_EXTRACT="$HOME/Games/.sh2_extract_tmp"
         rm -rf "$TMP_EXTRACT"
@@ -76,8 +83,39 @@ done
 
 MSC_DIR="${MSC:-$([[ -d "$ROOT/prebuilt/metal-shaderconverter/include" ]] && echo "$ROOT/prebuilt/metal-shaderconverter" || echo "/usr/local")}"
 [[ -f "$MSC_DIR/include/metal_irconverter/metal_irconverter.h" ]] || die "Metal Shader Converter was not found in $MSC_DIR (install from https://developer.apple.com/metal/shader-converter/ or set MSC=<prefix>)"
-DXC_DIR="${DXC:-$([[ -d "$ROOT/prebuilt/dxc/include" ]] && echo "$ROOT/prebuilt/dxc" || echo "/usr/local")}"
-[[ -f "$DXC_DIR/include/dxc/dxcapi.h" ]] || die "DirectX Shader Compiler was not found in $DXC_DIR (install the Vulkan SDK from https://vulkan.lunarg.com/sdk/home or set DXC=<prefix>)"
+
+find_dxc() {
+    local d
+    for d in "${DXC:-}" "$ROOT/prebuilt/dxc" "/usr/local" "$HOME"/VulkanSDK/*/macOS; do
+        [[ -n "$d" && -f "$d/include/dxc/dxcapi.h" && -f "$d/lib/libdxcompiler.dylib" ]] && { echo "$d"; return; }
+    done
+}
+DXC_DIR="$(find_dxc || true)"
+if [[ -z "$DXC_DIR" ]]; then
+    echo "==> Downloading DirectX Shader Compiler (LunarG Vulkan SDK)"
+    DXC_CACHE="$ROOT/build/dxc-cache"
+    rm -rf "$DXC_CACHE"
+    mkdir -p "$DXC_CACHE"
+    VULKAN_VER=$(curl -fsSL "https://vulkan.lunarg.com/sdk/latest/mac.txt" 2>/dev/null | tr -d '[:space:]' || true)
+    VULKAN_VER="${VULKAN_VER:-1.4.363.1}"
+    VULKAN_ZIP="$DXC_CACHE/vulkansdk-macos-$VULKAN_VER.zip"
+    curl -fL "https://sdk.lunarg.com/sdk/download/$VULKAN_VER/mac/vulkansdk-macos-$VULKAN_VER.zip" -o "$VULKAN_ZIP"
+    ditto -x -k "$VULKAN_ZIP" "$DXC_CACHE/unpacked"
+    VULKAN_APP=$(find "$DXC_CACHE/unpacked" -maxdepth 2 -name "vulkansdk-macos*.app" -type d | head -n 1 || true)
+    [[ -n "$VULKAN_APP" ]] || die "failed to unpack LunarG Vulkan SDK installer"
+    VULKAN_BIN=$(find "$VULKAN_APP/Contents/MacOS" -maxdepth 1 -type f -perm +111 | head -n 1 || true)
+    [[ -n "$VULKAN_BIN" ]] || die "LunarG Vulkan SDK installer binary not found"
+    "$VULKAN_BIN" --root "$DXC_CACHE/sdk" --accept-licenses --default-answer --confirm-command install
+    [[ -f "$DXC_CACHE/sdk/macOS/include/dxc/dxcapi.h" && -f "$DXC_CACHE/sdk/macOS/lib/libdxcompiler.dylib" ]] \
+        || die "DirectX Shader Compiler was not found in downloaded Vulkan SDK"
+    mkdir -p "$ROOT/prebuilt/dxc/include" "$ROOT/prebuilt/dxc/lib"
+    cp -R "$DXC_CACHE/sdk/macOS/include/dxc" "$ROOT/prebuilt/dxc/include/"
+    cp -f "$DXC_CACHE/sdk/macOS/lib/libdxcompiler.dylib" "$ROOT/prebuilt/dxc/lib/libdxcompiler.dylib"
+    codesign --force --sign - "$ROOT/prebuilt/dxc/lib/libdxcompiler.dylib" >/dev/null 2>&1 || true
+    rm -rf "$DXC_CACHE"
+    DXC_DIR="$ROOT/prebuilt/dxc"
+fi
+export DXC="$DXC_DIR"
 
 step 2 "Verifying your copy of the game"
 sha_of() { shasum -a 256 "$GAME/$1" | awk '{print $1}'; }

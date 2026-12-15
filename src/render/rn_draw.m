@@ -58,6 +58,7 @@ static __weak id<MTLCommandBuffer> cb_ring[64];       // the last command buffer
 #include <unistd.h>
 static pthread_mutex_t cb_mu = PTHREAD_MUTEX_INITIALIZER;
 static char cb_trace[64][4096]; static _Atomic uint32_t cb_trace_n[64]; static uint32_t cb_ops;
+static inline int trace_want(void) { return cb_trace_n[cb_seq & 63] + 64 < sizeof cb_trace[0]; }
 static void trace(const char *what) {
     cb_ops++;
     unsigned i = cb_seq & 63; uint32_t n = cb_trace_n[i]; size_t l = strlen(what);
@@ -212,7 +213,7 @@ static NSMutableArray *chunk_pool; static pthread_mutex_t chunk_mu = PTHREAD_MUT
 static void chunks_done(NSArray *chunks) {
     pthread_mutex_lock(&chunk_mu);
     if (!chunk_pool) chunk_pool = [NSMutableArray new];
-    for (id<MTLBuffer> b in chunks) if (b.length == CHUNK && chunk_pool.count < 16) [chunk_pool addObject:b];
+    for (id<MTLBuffer> b in chunks) if (b.length == CHUNK && chunk_pool.count < 6) [chunk_pool addObject:b];
     pthread_mutex_unlock(&chunk_mu);
 }
 static uint32_t enc_gen = 1;      // the encoder in use: counted up as each one is made (see use, prepare)
@@ -660,7 +661,7 @@ static void *scratch(size_t n, id<MTLBuffer> *buf, size_t *off) {
     if (!X.chunk || X.chunk_used + n > X.chunk.length) {
         X.chunk = nil;
         if (n <= CHUNK) { pthread_mutex_lock(&chunk_mu); if (chunk_pool.count) { X.chunk = chunk_pool.lastObject; [chunk_pool removeLastObject]; } pthread_mutex_unlock(&chunk_mu); }
-        if (!X.chunk) { X.chunk = [dev() newBufferWithLength:n > CHUNK ? n : CHUNK options:MTLResourceStorageModeShared]; rn_track((__bridge void *)X.chunk, 3); }
+        if (!X.chunk) { X.chunk = [dev() newBufferWithLength:n > CHUNK ? n : CHUNK options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined]; rn_track((__bridge void *)X.chunk, 3); }
         [X.chunks addObject:X.chunk]; X.chunk_used = 0;
     }
     *buf = X.chunk; *off = X.chunk_used; X.chunk_used += n;
@@ -1923,7 +1924,7 @@ static void ctx_DispatchComputeShader(CPU *c) {
     dump_groups[0] = x; dump_groups[1] = y; dump_groups[2] = z;
     if (!cs) return;
     RnShader *sh = cs->data;
-    { char nm[80]; snprintf(nm, sizeof nm, "%.12s(%ux%ux%u)", cs->name, x, y, z); trace(nm); }
+    if (trace_want()) { char nm[80]; snprintf(nm, sizeof nm, "%.12s(%ux%ux%u)", cs->name, x, y, z); trace(nm); } else cb_ops++;
     if (mfx_probe > 0) { mfx_probe--; RN_LOG("  probe: cs %.12s %s [%s] %ux%ux%u role %c\n", cs->name, sh->entry, ev_depth ? ev[ev_depth < 16 ? ev_depth - 1 : 15] : "-", x, y, z, mfx_role(cs->name) ? mfx_role(cs->name) : '-'); }
     if ((mfx_on || mfx_watch) && mfx_dispatch(cs, sh)) return;
     if (x && y && z) [X.cenc dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(sh->tg[0], sh->tg[1], sh->tg[2])];
@@ -1956,7 +1957,7 @@ static void ctx_DispatchIndirectComputeShader(CPU *c) {
     RnRes *cs = prepare_compute();
     if (!cs) return;
     RnShader *sh = cs->data;
-    { char nm[80]; snprintf(nm, sizeof nm, "%.12s(indirect)", cs->name); trace(nm); }
+    if (trace_want()) { char nm[80]; snprintf(nm, sizeof nm, "%.12s(indirect)", cs->name); trace(nm); } else cb_ops++;
     [X.cenc dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>)ab->obj indirectBufferOffset:(uint32_t)A2
                              threadsPerThreadgroup:MTLSizeMake(sh->tg[0], sh->tg[1], sh->tg[2])];
     ndispatch++;

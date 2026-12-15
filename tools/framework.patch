@@ -43,10 +43,40 @@ index fb3de50..56ec2c9 100644
      rt_log("[boot] entry returned %llu\n", (unsigned long long)r);
      return 0;
 diff --git a/runtime/cocoa.m b/runtime/cocoa.m
-index 5913852..498f8a0 100644
+index 5913852..9c54623 100644
 --- a/runtime/cocoa.m
 +++ b/runtime/cocoa.m
-@@ -372,9 +372,13 @@ void cocoa_frame_insets(int titled, int resizable, int *l, int *t, int *r, int *
+@@ -18,6 +18,7 @@
+ 
+ static double g_scale = 1;     // pixels per point (primary display)
+ static int g_active;
++static _Atomic int g_focused = 1;
+ static _Atomic int g_dx, g_dy;
+ 
+ // pixels per point of the primary display, known before AppKit starts (any thread)
+@@ -35,6 +36,7 @@ static void scale_init(void) {
+ static void on_main(dispatch_block_t b) { if ([NSThread isMainThread]) b(); else dispatch_sync(dispatch_get_main_queue(), b); }
+ int cocoa_is_main_thread(void) { return [NSThread isMainThread]; }
+ int cocoa_active(void) { return g_active; }
++int cocoa_is_focused(void) { return atomic_load_explicit(&g_focused, memory_order_relaxed); }
+ 
+ // ---------------- coordinates ----------------
+ static double primary_h(void) { double h = CGDisplayBounds(CGMainDisplayID()).size.height; return h > 0 ? h : 1080; }   // thread-safe
+@@ -73,11 +75,12 @@ - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
+     return NSTerminateCancel;
+ }
+ - (void)applicationDidBecomeActive:(NSNotification *)n {
++    atomic_store_explicit(&g_focused, 1, memory_order_relaxed);
+     for (NSWindow *w in NSApp.windows) if (w.visible && [w respondsToSelector:@selector(view)]) update_presentation((RTWindow *)w);
+     win_from_cocoa(0, WM_ACTIVATEAPP, 1, 0);
+     rt_cursor_app_active(1); rt_hid_mouse_app_active(1);
+ }
+-- (void)applicationDidResignActive:(NSNotification *)n { rt_cursor_app_active(0); rt_hid_mouse_app_active(0); win_from_cocoa(0, WM_ACTIVATEAPP, 0, 0); }
++- (void)applicationDidResignActive:(NSNotification *)n { atomic_store_explicit(&g_focused, 0, memory_order_relaxed); rt_cursor_app_active(0); rt_hid_mouse_app_active(0); win_from_cocoa(0, WM_ACTIVATEAPP, 0, 0); }
+ @end
+ 
+ static void app_init(void) {   // main thread
+@@ -372,9 +375,13 @@ void cocoa_frame_insets(int titled, int resizable, int *l, int *t, int *r, int *
  void rt_input_pump_mark(void);   // rawinput.c
  void cocoa_pump(int wait_ms) {
      if (![NSThread isMainThread]) return;
@@ -60,7 +90,7 @@ index 5913852..498f8a0 100644
          return;
      }
      @autoreleasepool {
-@@ -386,6 +390,7 @@ void cocoa_pump(int wait_ms) {
+@@ -386,6 +393,7 @@ void cocoa_pump(int wait_ms) {
          }
          [NSApp updateWindows];
      }
@@ -478,7 +508,7 @@ index 800029c..baecd36 100644
      uint32_t fflags;             // file: CreateFile flags (FILE_FLAG_OVERLAPPED, DELETE_ON_CLOSE, ...)
      uint64_t iocp, iocp_key;     // file: the completion port it is associated with, and its key (iocp.c)
 diff --git a/runtime/kernel32.c b/runtime/kernel32.c
-index adc42f4..38f9a20 100644
+index adc42f4..bea584e 100644
 --- a/runtime/kernel32.c
 +++ b/runtime/kernel32.c
 @@ -6,6 +6,7 @@
@@ -522,7 +552,20 @@ index adc42f4..38f9a20 100644
      struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000 };
      while (nanosleep(&ts, &ts) && errno == EINTR) {}
  }
-@@ -243,11 +265,26 @@ void I_kernel32_dll_VirtualFree(CPU *c) {
+@@ -114,7 +136,11 @@ void I_kernel32_dll_SwitchToThread(CPU *c) {
+         static _Atomic uint64_t calls, naps; calls++; if (run > 64) naps++;
+         if (calls % 200000 == 0) rt_log("[yield] %llu calls, %llu naps\n", (unsigned long long)calls, (unsigned long long)naps);
+     }
+-    if (!plain && run > 64) { struct timespec ts = { 0, 20000 }; nanosleep(&ts, NULL); }
++    if (!plain && run > 64) {
++        long ns = run > 256 ? 500000L : run > 128 ? 100000L : 25000L;
++        struct timespec ts = { 0, ns };
++        nanosleep(&ts, NULL);
++    }
+     else sched_yield();
+     RET(1);
+ }
+@@ -243,11 +269,26 @@ void I_kernel32_dll_VirtualFree(CPU *c) {
          pthread_mutex_unlock(&vmu);
          RET(1); return;
      }
@@ -552,7 +595,7 @@ index adc42f4..38f9a20 100644
      RET(1);
  }
  void I_kernel32_dll_VirtualProtect(CPU *c) { if (A3) wr32(A3, 0x04); RET(1); }
-@@ -397,11 +434,17 @@ static void cs_wait(_Atomic uint32_t *w) {
+@@ -397,11 +438,17 @@ static void cs_wait(_Atomic uint32_t *w) {
      for (int i = 0; i < 64; i++) {   // brief spin: most guest critical sections are short
          v = atomic_load_explicit(w, memory_order_relaxed);
          if (v == 0 && atomic_compare_exchange_weak_explicit(w, &v, 1, memory_order_acquire, memory_order_relaxed)) return;
@@ -572,7 +615,7 @@ index adc42f4..38f9a20 100644
          v = atomic_exchange_explicit(w, 2, memory_order_acquire);
      }
  }
-@@ -851,21 +894,30 @@ void I_kernel32_dll_GetStdHandle(CPU *c) {
+@@ -851,21 +898,30 @@ void I_kernel32_dll_GetStdHandle(CPU *c) {
      RET(n == -10 ? 0x5354443000000000ull : n == -11 ? 0x5354443100000000ull : 0x5354443200000000ull);
  }
  void I_kernel32_dll_InitializeSListHead(CPU *c) { memset(PTR(A0), 0, 16); }
@@ -610,7 +653,7 @@ index adc42f4..38f9a20 100644
  }
  void I_kernel32_dll_RtlCaptureContext(CPU *c) { memset(PTR(A0), 0, 0x4d0); }
  void I_kernel32_dll_RtlLookupFunctionEntry(CPU *c) { if (A1) wr64(A1, gimage_base); RET(0); }
-@@ -875,18 +927,54 @@ void I_kernel32_dll_GetFileType(CPU *c) {
+@@ -875,18 +931,54 @@ void I_kernel32_dll_GetFileType(CPU *c) {
      uint64_t h = A0;
      RET((h >> 32) == 0x53544430 || (h >> 32) == 0x53544431 || (h >> 32) == 0x53544432 ? 2 : 1);   // console : disk
  }
@@ -669,7 +712,7 @@ index adc42f4..38f9a20 100644
      wr64(b + 40, 128ull << 40); wr64(b + 48, 120ull << 40);
  }
  
-@@ -1081,7 +1169,6 @@ void I_kernel32_dll_GetProfileIntA(CPU *c) { RET((uint32_t)A2); }
+@@ -1081,7 +1173,6 @@ void I_kernel32_dll_GetProfileIntA(CPU *c) { RET((uint32_t)A2); }
  // GetThreadTimes(thread, *creation, *exit, *kernel, *user): FILETIMEs in 100 ns units. The calling thread's own
  // CPU times come from Mach: the calling thread (GetCurrentThread's pseudo handle) or any running thread by its handle
  // (the engine's performance overlay samples its worker threads this way: zeros hid their CPU rows).

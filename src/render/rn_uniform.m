@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <stdatomic.h>
+#include <time.h>
 #include "rn.h"
 
 // FRHIUniformBufferLayout after FRHIResource (0x10 bytes in this class, read from live objects): FString Name, TArray Resources (FRHIUniformBufferResource:
@@ -135,17 +136,46 @@ void rn_buf_pool_release(void *obj, uint32_t cap) {
     pthread_mutex_unlock(&bk->mu);
 }
 void rn_uniform_release(void *obj, uint32_t cap) { rn_buf_pool_release(obj, cap); }
+// Exact-size renamed buffer cache (<= 4 MB): guarantees mb.length == size for buffer views & stream sources.
+// Bounded at 64 MB total with 5 s idle eviction so transient buffers return cleanly to macOS VM.
+enum { EXACT_MAX = 128, EXACT_MAX_BYTES = 4u << 20 };
+static const uint64_t EXACT_MAX_TOTAL = 64u << 20;
+static const uint64_t EXACT_IDLE_NS = 5000000000ull;
+static struct { void *obj; uint64_t size, seq, at_ns; } exact_pool[EXACT_MAX];
+static uint64_t exact_total;
+static pthread_mutex_t exact_mu = PTHREAD_MUTEX_INITIALIZER;
+static void exact_evict_locked(uint64_t now, uint64_t need_room) {
+    for (int i = 0; i < EXACT_MAX; i++) {
+        if (exact_pool[i].obj && rn_cmd_done(exact_pool[i].seq) && now - exact_pool[i].at_ns >= EXACT_IDLE_NS) {
+            CFRelease(exact_pool[i].obj);
+            exact_total -= exact_pool[i].size;
+            exact_pool[i].obj = NULL;
+        }
+    }
+    while (exact_total + need_room > EXACT_MAX_TOTAL) {
+        int oldest = -1;
+        for (int i = 0; i < EXACT_MAX; i++) {
+            if (exact_pool[i].obj && rn_cmd_done(exact_pool[i].seq) &&
+                (oldest < 0 || exact_pool[i].at_ns < exact_pool[oldest].at_ns))
+                oldest = i;
+        }
+        if (oldest < 0) break;
+        CFRelease(exact_pool[oldest].obj);
+        exact_total -= exact_pool[oldest].size;
+        exact_pool[oldest].obj = NULL;
+    }
+}
 void rn_uniform_drain(void) {
     for (int b = 0; b < UB_BUCKETS; b++) {
         pthread_mutex_lock(&ub_pool[b].mu);
         ub_drain_locked(b);
         pthread_mutex_unlock(&ub_pool[b].mu);
     }
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    pthread_mutex_lock(&exact_mu);
+    exact_evict_locked(now, 0);
+    pthread_mutex_unlock(&exact_mu);
 }
-// Exact-size renamed buffer cache (<= 4 MB): guarantees mb.length == size for buffer views & stream sources
-enum { EXACT_MAX = 128, EXACT_MAX_BYTES = 4u << 20 };
-static struct { void *obj; uint64_t size, seq; } exact_pool[EXACT_MAX];
-static pthread_mutex_t exact_mu = PTHREAD_MUTEX_INITIALIZER;
 void *rn_buf_exact_alloc(uint64_t size) {
     if (!size || size > EXACT_MAX_BYTES) return NULL;
     pthread_mutex_lock(&exact_mu);
@@ -153,6 +183,7 @@ void *rn_buf_exact_alloc(uint64_t size) {
         if (exact_pool[i].obj && exact_pool[i].size == size && rn_cmd_done(exact_pool[i].seq)) {
             void *obj = exact_pool[i].obj;
             exact_pool[i].obj = NULL;
+            exact_total -= size;
             pthread_mutex_unlock(&exact_mu);
             return obj;
         }
@@ -164,7 +195,14 @@ void rn_buf_exact_release(void *obj, uint64_t size) {
     if (!obj) return;
     if (!size || size > EXACT_MAX_BYTES) { rn_release_later(obj); return; }
     uint64_t seq = rn_cmd_retire_seq();
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     pthread_mutex_lock(&exact_mu);
+    exact_evict_locked(now, size);
+    if (exact_total + size > EXACT_MAX_TOTAL) {
+        pthread_mutex_unlock(&exact_mu);
+        rn_release_later(obj);
+        return;
+    }
     int empty = -1, oldest_done = -1;
     for (int i = 0; i < EXACT_MAX; i++) {
         if (!exact_pool[i].obj) { empty = i; break; }
@@ -173,10 +211,15 @@ void rn_buf_exact_release(void *obj, uint64_t size) {
     }
     int dst = empty >= 0 ? empty : oldest_done;
     if (dst >= 0) {
-        if (exact_pool[dst].obj) CFRelease(exact_pool[dst].obj);
+        if (exact_pool[dst].obj) {
+            CFRelease(exact_pool[dst].obj);
+            exact_total -= exact_pool[dst].size;
+        }
         exact_pool[dst].obj = obj;
         exact_pool[dst].size = size;
         exact_pool[dst].seq = seq;
+        exact_pool[dst].at_ns = now;
+        exact_total += size;
         pthread_mutex_unlock(&exact_mu);
         return;
     }
@@ -264,6 +307,7 @@ static void rhi_CreateTextureSRV(CPU *c) {
         else if (pf == MTLPixelFormatX32_Stencil8)
             view = [mt newTextureViewWithPixelFormat:pf textureType:mt.textureType levels:NSMakeRange(mip, nmips) slices:sl
                                              swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleRed, MTLTextureSwizzleZero, MTLTextureSwizzleZero)];
+        else if (pf == mt.pixelFormat && mip == 0 && nmips == levels && sl.location == 0 && sl.length == slices) view = mt;
         else view = [mt newTextureViewWithPixelFormat:pf textureType:mt.textureType levels:NSMakeRange(mip, nmips) slices:sl];
         if (!view) view = mt;
     }

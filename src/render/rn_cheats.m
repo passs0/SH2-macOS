@@ -38,6 +38,7 @@
 #define OFF_UNLIMITED_AMMO             0x279            // USHCharacterPlayItemsComponent::bUnlimitedAmmo (live at 0x142b1acb9, 0x142b321f0)
 
 extern void rn_cvar_set(CPU *c, const char *name, const char *value);
+extern int cocoa_is_focused(void);
 
 typedef struct {
     const char *title;
@@ -304,14 +305,16 @@ void rn_cheats_tick(CPU *c) {
         }
     }
 
-    if ([NSApp isActive]) {
-        for (int i = 0; i < CHEAT_COUNT; i++) {
-            uint8_t down = CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, g_cheats[i].keycode) ? 1 : 0;
-            if (down && !g_prev_key[i]) enqueue_cheat(i);
-            g_prev_key[i] = down;
+    if (ticks % 4 == 0) {
+        if (cocoa_is_focused()) {
+            for (int i = 0; i < CHEAT_COUNT; i++) {
+                uint8_t down = CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, g_cheats[i].keycode) ? 1 : 0;
+                if (down && !g_prev_key[i]) enqueue_cheat(i);
+                g_prev_key[i] = down;
+            }
+        } else {
+            memset(g_prev_key, 0, sizeof g_prev_key);
         }
-    } else {
-        memset(g_prev_key, 0, sizeof g_prev_key);
     }
 
     for (;;) {

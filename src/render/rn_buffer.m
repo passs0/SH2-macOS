@@ -48,14 +48,19 @@ static void rhi_CreateBuffer(CPU *c) {
     int without = info ? rd8(info + 0x28) & 1 : 0;              // bWithoutNativeResource: a shell, filled by a transfer later
     id<MTLBuffer> b = nil;
     if (size && !without) {
-        b = [(__bridge id<MTLDevice>)rn_gpu.mtl newBufferWithLength:size options:MTLResourceStorageModeShared];
-        rn_track((__bridge void *)b, 1);
+        void *reused = rn_buf_exact_alloc(size);
+        b = reused ? CFBridgingRelease(reused) : [(__bridge id<MTLDevice>)rn_gpu.mtl newBufferWithLength:size options:MTLResourceStorageModeShared];
+        if (!reused) rn_track((__bridge void *)b, 1);
         if (array) {    // GetResourceData() and GetResourceDataSize() (vtable slots 2 and 3 in this engine), before the Null RHI discards the array
             uint64_t a[1] = { array };
             uint64_t data = guest_call(c, rd64(rd64(array) + 0x10), 1, a);
             uint64_t n = (uint32_t)guest_call(c, rd64(rd64(array) + 0x18), 1, a);
-            if (data && n) { memcpy(b.contents, PTR(data), n < size ? n : size); without = 2; }
+            uint64_t copied = (data && n) ? (n < size ? n : size) : 0;
+            if (copied) { memcpy(b.contents, PTR(data), copied); without = 2; }
+            if (reused && copied < size) memset((uint8_t *)b.contents + copied, 0, size - copied);
             c->rcx = self; c->rdx = out; c->r8 = cl; c->r9 = size;
+        } else if (reused) {
+            memset(b.contents, 0, size);
         }
     }
     rn_null_call(c, 41);

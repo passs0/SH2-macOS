@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #define GA_CONSOLE_MANAGER 0x1480633c8ull      // IConsoleManager::Singleton
@@ -258,9 +259,24 @@ static void chosen_resolution(CPU *c) {
     guest_call(c, rd64(rd64(frame) + 8), 4, a);
     extern void rn_viewport_window_size(CPU *, uint32_t, uint32_t); rn_viewport_window_size(c, w, h);
 }
+static int streaming_pool_mb(void) {
+    static int mb;
+    if (!mb) {
+        uint64_t ram = 0; size_t sz = sizeof ram;
+        if (sysctlbyname("hw.memsize", &ram, &sz, NULL, 0) || !ram) ram = 16ull << 30;
+        mb = ram <= (8ull << 30) ? 1024 : ram <= (18ull << 30) ? 1536 : 2048;
+    }
+    return mb;
+}
 static void apply_tuning(CPU *c) {
     // Only visually-neutral memory/overhead tuning by default so SH2's lighting, shadows, and atmosphere stay authentic.
-    apply(c, "r.Streaming.PoolSize=1536,r.LensFlareQuality=0");
+    char buf[256];
+    snprintf(buf, sizeof buf,
+             "r.Streaming.PoolSize=%d,r.Streaming.LimitPoolSizeToVRAM=1,"
+             "r.RenderTargetPoolMin=300,r.CreateShadersOnLoad=0,"
+             "r.ShaderPipelineCache.BatchTime=1.5,r.LensFlareQuality=0",
+             streaming_pool_mb());
+    apply(c, buf);
 }
 static void apply_streaming(CPU *c) {
     // Spread UE5 level streaming and GC across frames to reduce 1-3s traversal hitches without altering visuals.
@@ -293,7 +309,7 @@ static void rhi_Tick(CPU *c) {
         if (++ticks % 120 == 0) {
             static uint64_t pool_var;
             if (!pool_var) pool_var = find(c, "r.Streaming.PoolSize");
-            if (pool_var && get_int(c, pool_var) != 1536) apply_tuning(c);
+            if (pool_var && get_int(c, pool_var) != streaming_pool_mb()) apply_tuning(c);
         }
         return;
     }

@@ -160,7 +160,8 @@ static void rhi_CreateTexture(CPU *c) {
         d.pixelFormat = pf; d.width = w; d.height = h; d.depth = dim == DIM_3D ? depth : 1;
         d.mipmapLevelCount = mips ? mips : 1; d.sampleCount = samples > 1 ? samples : 1;
         d.arrayLength = dim == DIM_2D_ARRAY || dim == DIM_CUBE_ARRAY ? (array ? array : 1) : 1;
-        d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView
+        d.usage = MTLTextureUsageShaderRead
+                | (pf == MTLPixelFormatDepth16Unorm ? 0 : MTLTextureUsagePixelFormatView)
                 | (flags & (TEXF_RENDER_TARGET | TEXF_RESOLVE_TARGET | TEXF_DEPTH_STENCIL) ? MTLTextureUsageRenderTarget : 0)
                 | (flags & TEXF_UAV ? MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget : 0);   // RHIClearUAV clears with a pass
         // InterlockedAdd and the like on a 32-bit integer UAV are Metal's texture atomics, which need the usage declared

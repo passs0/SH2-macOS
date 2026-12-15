@@ -15,6 +15,7 @@
 
 extern void *rt_window_metal_layer(uint64_t hwnd);
 extern uint64_t rt_last_surface_hwnd;
+extern int cocoa_is_focused(void);
 
 typedef struct { uint64_t rhi; uint64_t hwnd; void *layer; uint32_t w, h, format; int fullscreen; uint64_t presents; uint64_t back; uint32_t back_format; int hdr; } Viewport;   // back: the back buffer, an FRHITexture *
 static Viewport viewports[8];
@@ -462,6 +463,11 @@ static void ctx_EndDrawingViewport(CPU *c) {
         if (paced) [final_cb addCompletedHandler:^(id<MTLCommandBuffer> b) { (void)b; dispatch_semaphore_signal(frame_sem); }];
         rn_cmd_commit(d, want_shot);
         if (want_shot) shot(src, every > 0 ? shot_name : n);
+        if (layer && (A2 & 1)) {
+            static int bg_throttle = -1;
+            if (bg_throttle < 0) { const char *e = getenv("RT_RN_BG_THROTTLE"); bg_throttle = e ? atoi(e) != 0 : 1; }
+            if (bg_throttle && !cocoa_is_focused()) usleep(33000);
+        }
         if (fg_on && n % 600 == 0) RN_LOG("MetalFX frame generation: %llu pictures made between frames so far\n", (unsigned long long)fg_shown);
         if (n == 1 || n % 600 == 0) {
             uint64_t nb, bb, nt, tb, sh[4], ps[6], ar[2], dr[8];

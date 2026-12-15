@@ -6,11 +6,13 @@
 // it would compute something else.
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <cstdio>
-#include <string>
-#include <regex>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <string_view>
 #include "dxc/dxcapi.h"
 static DxcCreateInstanceProc dxc_create(void) {
     // C++11 thread-safe static initialization: UE5 creates shaders across worker threads simultaneously at startup,
@@ -28,31 +30,87 @@ static DxcCreateInstanceProc dxc_create(void) {
     }();
     return create;
 }
-extern "C" void *rn_dxil_without_wave_size(const void *dxil, size_t size, size_t *out_size) {
+
+struct DxcCtx {
+    IDxcLibrary *lib;
+    IDxcCompiler *comp;
+    IDxcAssembler *as;
+};
+static pthread_key_t dxc_key;
+static pthread_once_t dxc_key_once = PTHREAD_ONCE_INIT;
+static void dxc_ctx_free(void *p) {
+    DxcCtx *ctx = (DxcCtx *)p;
+    if (!ctx) return;
+    if (ctx->as) ctx->as->Release();
+    if (ctx->comp) ctx->comp->Release();
+    if (ctx->lib) ctx->lib->Release();
+    delete ctx;
+}
+static void dxc_key_init(void) { pthread_key_create(&dxc_key, dxc_ctx_free); }
+static DxcCtx *dxc_thread_ctx(void) {
+    pthread_once(&dxc_key_once, dxc_key_init);
+    DxcCtx *ctx = (DxcCtx *)pthread_getspecific(dxc_key);
+    if (ctx) return ctx;
     DxcCreateInstanceProc create = dxc_create();
     if (!create) return NULL;
     IDxcLibrary *lib = NULL; IDxcCompiler *comp = NULL; IDxcAssembler *as = NULL;
+    if (create(CLSID_DxcLibrary, __uuidof(IDxcLibrary), (void **)&lib) < 0
+        || create(CLSID_DxcCompiler, __uuidof(IDxcCompiler), (void **)&comp) < 0
+        || create(CLSID_DxcAssembler, __uuidof(IDxcAssembler), (void **)&as) < 0) {
+        if (as) as->Release(); if (comp) comp->Release(); if (lib) lib->Release();
+        return NULL;
+    }
+    ctx = new DxcCtx{lib, comp, as};
+    pthread_setspecific(dxc_key, ctx);
+    return ctx;
+}
+
+static bool find_wave_size_attr(std::string_view sv, size_t *out_lo, size_t *out_hi) {
+    static constexpr std::string_view kPat = ", i32 11, !";
+    size_t pos = 0;
+    while ((pos = sv.find(kPat, pos)) != std::string_view::npos) {
+        size_t d = pos + kPat.size();
+        if (d < sv.size() && sv[d] >= '0' && sv[d] <= '9') {
+            while (d < sv.size() && sv[d] >= '0' && sv[d] <= '9') d++;
+            *out_lo = pos;
+            *out_hi = d;
+            return true;
+        }
+        pos += kPat.size();
+    }
+    return false;
+}
+
+static bool needs_nan_guard(std::string_view sv) {
+    return sv.find("@dx.op.unary.f32(") != std::string_view::npos
+        || sv.find("@dx.op.unary.f16(") != std::string_view::npos
+        || sv.find("@dx.op.storeOutput.f32(") != std::string_view::npos
+        || sv.find("@dx.op.storeOutput.f16(") != std::string_view::npos;
+}
+
+static void *assemble_ll(DxcCtx *ctx, const char *data, size_t len, const char *tag, size_t *out_size) {
+    IDxcBlobEncoding *ll = NULL; IDxcOperationResult *r = NULL; IDxcBlob *out = NULL;
     void *result = NULL;
-    if (create(CLSID_DxcLibrary, __uuidof(IDxcLibrary), (void **)&lib) < 0 || create(CLSID_DxcCompiler, __uuidof(IDxcCompiler), (void **)&comp) < 0
-        || create(CLSID_DxcAssembler, __uuidof(IDxcAssembler), (void **)&as) < 0) goto done;
-    {
-        IDxcBlobEncoding *in = NULL, *text = NULL, *ll = NULL; IDxcOperationResult *r = NULL; IDxcBlob *out = NULL;
-        if (lib->CreateBlobWithEncodingFromPinned(dxil, (UINT32)size, 0, &in) >= 0 && comp->Disassemble(in, &text) >= 0 && text) {
-            std::string s((const char *)text->GetBufferPointer(), text->GetBufferSize());
-            while (!s.empty() && s.back() == 0) s.pop_back();
-            if (s.find("dx.op.wave") == std::string::npos) {
-                std::string t = std::regex_replace(s, std::regex(", i32 11, ![0-9]+"), "", std::regex_constants::format_first_only);
-                HRESULT st = -1;
-                if (t != s && lib->CreateBlobWithEncodingOnHeapCopy(t.data(), (UINT32)t.size(), 65001, &ll) >= 0 && as->AssembleToContainer(ll, &r) >= 0 && r
-                    && r->GetStatus(&st) >= 0 && st >= 0 && r->GetResult(&out) >= 0 && out) {
-                    *out_size = out->GetBufferSize(); result = malloc(*out_size); memcpy(result, out->GetBufferPointer(), *out_size);
-                }
+    HRESULT st = -1;
+    if (ctx->lib->CreateBlobWithEncodingOnHeapCopy(data, (UINT32)len, 65001, &ll) >= 0
+        && ctx->as->AssembleToContainer(ll, &r) >= 0 && r
+        && r->GetStatus(&st) >= 0 && st >= 0 && r->GetResult(&out) >= 0 && out) {
+        *out_size = out->GetBufferSize();
+        result = malloc(*out_size);
+        if (result) memcpy(result, out->GetBufferPointer(), *out_size);
+    } else if (tag) {
+        static _Atomic int err_logged;
+        if (atomic_fetch_add(&err_logged, 1) < 5) {
+            IDxcBlobEncoding *eb = NULL;
+            if (r && r->GetErrorBuffer(&eb) >= 0 && eb) {
+                fprintf(stderr, "[rn] %s assemble failed (st=0x%x): %.*s\n", tag, (unsigned)st, (int)eb->GetBufferSize(), (const char *)eb->GetBufferPointer());
+                eb->Release();
+            } else {
+                fprintf(stderr, "[rn] %s assemble failed (st=0x%x)\n", tag, (unsigned)st);
             }
         }
-        if (out) out->Release(); if (r) r->Release(); if (ll) ll->Release(); if (text) text->Release(); if (in) in->Release();
     }
-done:
-    if (as) as->Release(); if (comp) comp->Release(); if (lib) lib->Release();
+    if (out) out->Release(); if (r) r->Release(); if (ll) ll->Release();
     return result;
 }
 
@@ -65,92 +123,131 @@ done:
 // When FMax is inserted into a module that does not already declare @dx.op.binary.{f32,f16}, the declaration is
 // added so DXC assembly never fails silently. (Metal Shader Converter also keeps NaN semantics and clamps NaN
 // sample coordinates to 0 via IRCompatibilityFlagDisableNanInfOptimization | IRCompatibilityFlagSampleNanToZero.)
-// NULL: nothing to guard.
-extern "C" void *rn_dxil_nan_guard(const void *dxil, size_t size, size_t *out_size) {
-    DxcCreateInstanceProc create = dxc_create();
-    if (!create) return NULL;
-    IDxcLibrary *lib = NULL; IDxcCompiler *comp = NULL; IDxcAssembler *as = NULL;
+// NULL: nothing to modify (or shader uses wave ops / DXC unavailable).
+extern "C" void *rn_dxil_fix(const void *dxil, size_t size, int strip_wave, int nan_guard, size_t *out_size) {
+    DxcCtx *ctx = dxc_thread_ctx();
+    if (!ctx) return NULL;
     void *result = NULL;
-    if (create(CLSID_DxcLibrary, __uuidof(IDxcLibrary), (void **)&lib) < 0 || create(CLSID_DxcCompiler, __uuidof(IDxcCompiler), (void **)&comp) < 0
-        || create(CLSID_DxcAssembler, __uuidof(IDxcAssembler), (void **)&as) < 0) goto done;
-    {
-        IDxcBlobEncoding *in = NULL, *text = NULL, *ll = NULL; IDxcOperationResult *r = NULL; IDxcBlob *out = NULL;
-        if (lib->CreateBlobWithEncodingFromPinned(dxil, (UINT32)size, 0, &in) >= 0 && comp->Disassemble(in, &text) >= 0 && text) {
-            std::string s((const char *)text->GetBufferPointer(), text->GetBufferSize());
-            while (!s.empty() && s.back() == 0) s.pop_back();
-            std::string t; t.reserve(s.size() + 4096); int k = 0;
+    IDxcBlobEncoding *in = NULL, *text = NULL;
+    if (ctx->lib->CreateBlobWithEncodingFromPinned(dxil, (UINT32)size, 0, &in) >= 0
+        && ctx->comp->Disassemble(in, &text) >= 0 && text) {
+        std::string_view sv((const char *)text->GetBufferPointer(), text->GetBufferSize());
+        while (!sv.empty() && sv.back() == 0) sv.remove_suffix(1);
+
+        std::string stripped;
+        if (strip_wave) {
+            if (sv.find("dx.op.wave") != std::string_view::npos) goto done;
+            size_t wlo = 0, whi = 0;
+            if (!find_wave_size_attr(sv, &wlo, &whi)) goto done;
+            stripped.reserve(sv.size() - (whi - wlo));
+            stripped.append(sv.substr(0, wlo));
+            stripped.append(sv.substr(whi));
+            if (!nan_guard || !needs_nan_guard(stripped)) {
+                result = assemble_ll(ctx, stripped.data(), stripped.size(), NULL, out_size);
+                goto done;
+            }
+            sv = stripped;
+        } else if (!nan_guard || !needs_nan_guard(sv)) {
+            goto done;
+        }
+
+        {
+            std::string t;
+            t.reserve(sv.size() + 4096);
+            int k = 0;
             bool has_bin_f32 = false, has_bin_f16 = false;
             bool used_bin_f32 = false, used_bin_f16 = false;
+            std::string mod_line;
             size_t pos = 0;
-            while (pos < s.size()) {
-                size_t e = s.find('\n', pos); if (e == std::string::npos) e = s.size();
-                std::string line = s.substr(pos, e - pos); pos = e + 1;
-                if (line.find("declare ") != std::string::npos) {
-                    if (line.find("@dx.op.binary.f32(") != std::string::npos) has_bin_f32 = true;
-                    if (line.find("@dx.op.binary.f16(") != std::string::npos) has_bin_f16 = true;
-                    t += line; t += '\n';
+            while (pos < sv.size()) {
+                size_t e = sv.find('\n', pos);
+                if (e == std::string_view::npos) e = sv.size();
+                std::string_view line = sv.substr(pos, e - pos);
+                pos = e + 1;
+                if (line.find("declare ") != std::string_view::npos) {
+                    if (line.find("@dx.op.binary.f32(") != std::string_view::npos) has_bin_f32 = true;
+                    if (line.find("@dx.op.binary.f16(") != std::string_view::npos) has_bin_f16 = true;
+                    t.append(line); t.push_back('\n');
                     continue;
                 }
+                bool modified = false;
+                auto ensure_mod = [&]() -> std::string & {
+                    if (!modified) { mod_line.assign(line); modified = true; }
+                    return mod_line;
+                };
+                std::string_view cur = line;
                 // Clamp domain-restricted unary f32 ops: Log (23) -> FLT_MIN, Sqrt (24) -> 0.0, Rsqrt (25) -> FLT_MIN.
                 // Match @dx.op.unary.f32( directly so fast-math flags between 'call' and the symbol are not missed.
-                size_t u32 = line.find("@dx.op.unary.f32(");
-                if (u32 != std::string::npos) {
+                size_t u32 = cur.find("@dx.op.unary.f32(");
+                if (u32 != std::string_view::npos) {
                     size_t p = u32 + 17;
                     const char *min_lit = NULL;
-                    if (!line.compare(p, 14, "i32 23, float "))      { min_lit = "0x3810000000000000"; p += 14; }
-                    else if (!line.compare(p, 14, "i32 24, float ")) { min_lit = "0.000000e+00";       p += 14; }
-                    else if (!line.compare(p, 14, "i32 25, float ")) { min_lit = "0x3810000000000000"; p += 14; }
+                    if (cur.compare(p, 14, "i32 23, float ") == 0)      { min_lit = "0x3810000000000000"; p += 14; }
+                    else if (cur.compare(p, 14, "i32 24, float ") == 0) { min_lit = "0.000000e+00";       p += 14; }
+                    else if (cur.compare(p, 14, "i32 25, float ") == 0) { min_lit = "0x3810000000000000"; p += 14; }
                     if (min_lit) {
-                        size_t cl = line.find(')', p);
-                        if (cl != std::string::npos && p < cl && line[p] == '%') {
-                            std::string v = line.substr(p, cl - p); char nm[48]; snprintf(nm, sizeof nm, "%%rnlg%d", k++);
-                            t += "  " + std::string(nm) + " = call float @dx.op.binary.f32(i32 35, float " + v + ", float " + min_lit + ")\n";
-                            line = line.substr(0, p) + nm + line.substr(cl);
+                        size_t cl = cur.find(')', p);
+                        if (cl != std::string_view::npos && p < cl && cur[p] == '%') {
+                            std::string_view v = cur.substr(p, cl - p);
+                            char nm[48]; snprintf(nm, sizeof nm, "%%rnlg%d", k++);
+                            t.append("  "); t.append(nm);
+                            t.append(" = call float @dx.op.binary.f32(i32 35, float ");
+                            t.append(v); t.append(", float "); t.append(min_lit); t.append(")\n");
+                            ensure_mod().replace(p, cl - p, nm);
+                            cur = mod_line;
                             used_bin_f32 = true;
                         }
                     }
                 }
                 // Clamp domain-restricted unary f16 ops: Log (23) -> HALF_MIN, Sqrt (24) -> 0.0h, Rsqrt (25) -> HALF_MIN.
-                size_t u16 = line.find("@dx.op.unary.f16(");
-                if (u16 != std::string::npos) {
+                size_t u16 = cur.find("@dx.op.unary.f16(");
+                if (u16 != std::string_view::npos) {
                     size_t p = u16 + 17;
                     const char *min_lit = NULL;
-                    if (!line.compare(p, 13, "i32 23, half "))      { min_lit = "0xH0400"; p += 13; }
-                    else if (!line.compare(p, 13, "i32 24, half ")) { min_lit = "0xH0000"; p += 13; }
-                    else if (!line.compare(p, 13, "i32 25, half ")) { min_lit = "0xH0400"; p += 13; }
+                    if (cur.compare(p, 13, "i32 23, half ") == 0)      { min_lit = "0xH0400"; p += 13; }
+                    else if (cur.compare(p, 13, "i32 24, half ") == 0) { min_lit = "0xH0000"; p += 13; }
+                    else if (cur.compare(p, 13, "i32 25, half ") == 0) { min_lit = "0xH0400"; p += 13; }
                     if (min_lit) {
-                        size_t cl = line.find(')', p);
-                        if (cl != std::string::npos && p < cl && line[p] == '%') {
-                            std::string v = line.substr(p, cl - p); char nm[48]; snprintf(nm, sizeof nm, "%%rnlg%d", k++);
-                            t += "  " + std::string(nm) + " = call half @dx.op.binary.f16(i32 35, half " + v + ", half " + min_lit + ")\n";
-                            line = line.substr(0, p) + nm + line.substr(cl);
+                        size_t cl = cur.find(')', p);
+                        if (cl != std::string_view::npos && p < cl && cur[p] == '%') {
+                            std::string_view v = cur.substr(p, cl - p);
+                            char nm[48]; snprintf(nm, sizeof nm, "%%rnlg%d", k++);
+                            t.append("  "); t.append(nm);
+                            t.append(" = call half @dx.op.binary.f16(i32 35, half ");
+                            t.append(v); t.append(", half "); t.append(min_lit); t.append(")\n");
+                            ensure_mod().replace(p, cl - p, nm);
+                            cur = mod_line;
                             used_bin_f16 = true;
                         }
                     }
                 }
-                size_t a = line.find("@dx.op.storeOutput.f32(");
-                if (a != std::string::npos) {
-                    size_t close = line.find(')', a), f = close == std::string::npos ? std::string::npos : line.rfind("float ", close);
-                    if (f != std::string::npos && f + 6 < close && line[f + 6] == '%') {
-                        std::string v = line.substr(f + 6, close - f - 6); char nm[48];
-                        snprintf(nm, sizeof nm, "%%rnnan%d", k++);
-                        t += "  " + std::string(nm) + " = fcmp uno float " + v + ", " + v + "\n";
-                        t += "  " + std::string(nm) + "v = select i1 " + nm + ", float 0.000000e+00, float " + v + "\n";
-                        line = line.substr(0, f + 6) + nm + "v" + line.substr(close);
+                size_t a = cur.find("@dx.op.storeOutput.f32(");
+                if (a != std::string_view::npos) {
+                    size_t close = cur.find(')', a), f = close == std::string_view::npos ? std::string_view::npos : cur.rfind("float ", close);
+                    if (f != std::string_view::npos && f + 6 < close && cur[f + 6] == '%') {
+                        std::string v(cur.substr(f + 6, close - f - 6));
+                        char nm[48]; snprintf(nm, sizeof nm, "%%rnnan%d", k++);
+                        t.append("  "); t.append(nm); t.append(" = fcmp uno float "); t.append(v); t.append(", "); t.append(v); t.push_back('\n');
+                        t.append("  "); t.append(nm); t.append("v = select i1 "); t.append(nm); t.append(", float 0.000000e+00, float "); t.append(v); t.push_back('\n');
+                        std::string rep(nm); rep.push_back('v');
+                        ensure_mod().replace(f + 6, close - (f + 6), rep);
+                        cur = mod_line;
                     }
                 }
-                size_t a16 = line.find("@dx.op.storeOutput.f16(");
-                if (a16 != std::string::npos) {
-                    size_t close = line.find(')', a16), f = close == std::string::npos ? std::string::npos : line.rfind("half ", close);
-                    if (f != std::string::npos && f + 5 < close && line[f + 5] == '%') {
-                        std::string v = line.substr(f + 5, close - f - 5); char nm[48];
-                        snprintf(nm, sizeof nm, "%%rnnan%d", k++);
-                        t += "  " + std::string(nm) + " = fcmp uno half " + v + ", " + v + "\n";
-                        t += "  " + std::string(nm) + "v = select i1 " + nm + ", half 0xH0000, half " + v + "\n";
-                        line = line.substr(0, f + 5) + nm + "v" + line.substr(close);
+                size_t a16 = cur.find("@dx.op.storeOutput.f16(");
+                if (a16 != std::string_view::npos) {
+                    size_t close = cur.find(')', a16), f = close == std::string_view::npos ? std::string_view::npos : cur.rfind("half ", close);
+                    if (f != std::string_view::npos && f + 5 < close && cur[f + 5] == '%') {
+                        std::string v(cur.substr(f + 5, close - f - 5));
+                        char nm[48]; snprintf(nm, sizeof nm, "%%rnnan%d", k++);
+                        t.append("  "); t.append(nm); t.append(" = fcmp uno half "); t.append(v); t.append(", "); t.append(v); t.push_back('\n');
+                        t.append("  "); t.append(nm); t.append("v = select i1 "); t.append(nm); t.append(", half 0xH0000, half "); t.append(v); t.push_back('\n');
+                        std::string rep(nm); rep.push_back('v');
+                        ensure_mod().replace(f + 5, close - (f + 5), rep);
+                        cur = mod_line;
                     }
                 }
-                t += line; t += '\n';
+                t.append(cur); t.push_back('\n');
             }
             if (k) {
                 std::string decls;
@@ -161,29 +258,24 @@ extern "C" void *rn_dxil_nan_guard(const void *dxil, size_t size, size_t *out_si
                     if (ins == std::string::npos) ins = t.find("\n!llvm.");
                     if (ins == std::string::npos) ins = t.find("\n!dx.");
                     if (ins != std::string::npos) t.insert(ins + 1, decls);
-                    else t += "\n" + decls;
+                    else { t.push_back('\n'); t.append(decls); }
                 }
-                HRESULT st = -1;
-                if (lib->CreateBlobWithEncodingOnHeapCopy(t.data(), (UINT32)t.size(), 65001, &ll) >= 0 && as->AssembleToContainer(ll, &r) >= 0 && r
-                    && r->GetStatus(&st) >= 0 && st >= 0 && r->GetResult(&out) >= 0 && out) {
-                    *out_size = out->GetBufferSize(); result = malloc(*out_size); memcpy(result, out->GetBufferPointer(), *out_size);
-                } else {
-                    static int err_logged;
-                    if (err_logged++ < 5) {
-                        IDxcBlobEncoding *eb = NULL;
-                        if (r && r->GetErrorBuffer(&eb) >= 0 && eb) {
-                            fprintf(stderr, "[rn] rn_dxil_nan_guard assemble failed (st=0x%x): %.*s\n", (unsigned)st, (int)eb->GetBufferSize(), (const char *)eb->GetBufferPointer());
-                            eb->Release();
-                        } else {
-                            fprintf(stderr, "[rn] rn_dxil_nan_guard assemble failed (st=0x%x)\n", (unsigned)st);
-                        }
-                    }
-                }
+                result = assemble_ll(ctx, t.data(), t.size(), "rn_dxil_nan_guard", out_size);
+            } else if (strip_wave) {
+                result = assemble_ll(ctx, stripped.data(), stripped.size(), NULL, out_size);
             }
         }
-        if (out) out->Release(); if (r) r->Release(); if (ll) ll->Release(); if (text) text->Release(); if (in) in->Release();
     }
 done:
-    if (as) as->Release(); if (comp) comp->Release(); if (lib) lib->Release();
+    if (text) text->Release();
+    if (in) in->Release();
     return result;
+}
+
+extern "C" void *rn_dxil_without_wave_size(const void *dxil, size_t size, size_t *out_size) {
+    return rn_dxil_fix(dxil, size, 1, 0, out_size);
+}
+
+extern "C" void *rn_dxil_nan_guard(const void *dxil, size_t size, size_t *out_size) {
+    return rn_dxil_fix(dxil, size, 0, 1, out_size);
 }

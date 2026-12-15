@@ -1,3 +1,43 @@
+diff --git a/recomp.mk b/recomp.mk
+index 74a745d..c1b5bd5 100644
+--- a/recomp.mk
++++ b/recomp.mk
+@@ -71,9 +71,16 @@ gen:
+ 
+ GEN_SRC = $(sort $(wildcard $(GEN_DIR)/code_*.c)) $(GEN_DIR)/tables.c
+ GEN_OBJ = $(patsubst %.c,$(BUILD)/%.o,$(GEN_SRC))
+-$(BUILD)/$(GEN_DIR)/%.o: $(GEN_DIR)/%.c $(FW)/runtime/cpu.h $(FW)/runtime/tables.h
++GEN_PCH = $(BUILD)/$(GEN_DIR)/pch.h.pch
++$(GEN_PCH): $(GEN_DIR)/pch.h $(GEN_DIR)/funcs.h $(FW)/runtime/cpu.h
++	@mkdir -p $(dir $@)
++	$(CC) $(GEN_CFLAGS) -I$(GEN_DIR) -x c-header $< -o $@
++$(BUILD)/$(GEN_DIR)/tables.o: $(GEN_DIR)/tables.c $(GEN_DIR)/funcs.h $(FW)/runtime/cpu.h $(FW)/runtime/tables.h
+ 	@mkdir -p $(dir $@)
+ 	$(CC) $(GEN_CFLAGS) -c $< -o $@
++$(BUILD)/$(GEN_DIR)/code_%.o: $(GEN_DIR)/code_%.c $(GEN_PCH)
++	@mkdir -p $(dir $@)
++	$(CC) $(GEN_CFLAGS) -include-pch $(GEN_PCH) -c $< -o $@
+ $(BUILD)/libgame.a: $(GEN_OBJ)
+ 	rm -f $@; ar rcs $@ $^
+ 
+@@ -158,9 +165,16 @@ gen-$(1):
+ 	$$(TRANSLATE) $(2) $(3) --module $(1) $(4)
+ $(1)_SRC = $$(sort $$(wildcard $(3)/code_*.c)) $(3)/tables.c
+ $(1)_OBJ = $$(patsubst %.c,$$(BUILD)/%.o,$$($(1)_SRC))
+-$$(BUILD)/$(3)/%.o: $(3)/%.c $$(FW)/runtime/cpu.h $$(FW)/runtime/tables.h
++$(1)_PCH = $$(BUILD)/$(3)/pch.h.pch
++$$($(1)_PCH): $(3)/pch.h $(3)/funcs.h $$(FW)/runtime/cpu.h
++	@mkdir -p $$(dir $$@)
++	$$(CC) $$(GEN_CFLAGS) $(5) -I$(3) -x c-header $$< -o $$@
++$$(BUILD)/$(3)/tables.o: $(3)/tables.c $(3)/funcs.h $$(FW)/runtime/cpu.h $$(FW)/runtime/tables.h
+ 	@mkdir -p $$(dir $$@)
+ 	$$(CC) $$(GEN_CFLAGS) $(5) -c $$< -o $$@
++$$(BUILD)/$(3)/code_%.o: $(3)/code_%.c $$($(1)_PCH)
++	@mkdir -p $$(dir $$@)
++	$$(CC) $$(GEN_CFLAGS) $(5) -include-pch $$($(1)_PCH) -c $$< -o $$@
+ $$(BUILD)/lib$(1).a: $$($(1)_OBJ)
+ 	rm -f $$@; ar rcs $$@ $$^
+ .PHONY: gen-$(1)
 diff --git a/runtime/boot.c b/runtime/boot.c
 index fb3de50..56ec2c9 100644
 --- a/runtime/boot.c
@@ -1375,7 +1415,7 @@ index b556fda..1c5a82b 100644
  // CoCreateInstance hook: CLSID_MMDeviceEnumerator {BCDE0395-E52F-467C-8E3D-C4579291692E}
  uint32_t wasapi_cocreate(uint64_t clsid, uint64_t iid, uint64_t ppv) {
 diff --git a/tools/recomp64.py b/tools/recomp64.py
-index a54ad7b..1fbf03c 100644
+index a54ad7b..ff3876d 100644
 --- a/tools/recomp64.py
 +++ b/tools/recomp64.py
 @@ -47,7 +47,7 @@ CC = {
@@ -1607,22 +1647,284 @@ index a54ad7b..1fbf03c 100644
          return False
  
      # -- x87 (rare: CRT math) --
-@@ -1602,11 +1632,16 @@ def write_module_tables(outdir, module, pe, allimp):
-             f.write("void rt_register_module_tls(const GModule *m, uint64_t start, uint64_t end, uint64_t index, uint32_t zero);\n")
-             f.write("__attribute__((constructor)) static void register_tls(void) { rt_register_module_tls(&gmod_%s, 0x%xull, 0x%xull, 0x%xull, %d); }\n"
-                     % (m, t["start"], t["end"], t["index"], t["zero"]))
--        # exports called through another module's import table (I_<dll>_dll_<name>): load the DLL on first use, then run the code
-+        # exports called through another module's import table (I_<dll>_dll_<name>): load the DLL on first use, then call directly
-         dll = module.lower() + ".dll"
-+        f.write("static int gmod_%s_ready;\n" % m)
-         for name, addr in sorted(pe.exports.items()):
-             if name.startswith("#"): continue
--            f.write("void I_%s(CPU *c) { rt_module_call(c, &gmod_%s, 0x%xull); }\n" % (cname(dll + "!" + name), m, addr))
-+            if addr in TR.funcs_set:
-+                f.write("void I_%s(CPU *c) { if (__builtin_expect(!__atomic_load_n(&gmod_%s_ready, __ATOMIC_ACQUIRE), 0)) rt_module_ensure(c, &gmod_%s, &gmod_%s_ready); F_%x(c); c->rsp -= 8; }\n"
-+                        % (cname(dll + "!" + name), m, m, m, addr))
-+            else:
-+                f.write("void I_%s(CPU *c) { rt_module_call(c, &gmod_%s, 0x%xull); }\n" % (cname(dll + "!" + name), m, addr))
-         f.write("__attribute__((constructor)) static void register_module(void) { rt_register_module(&gmod_%s); }\n" % m)
+@@ -1327,6 +1357,38 @@ def lea_target(a, sz, opst):
+     d = int(m.group(2), 0)
+     return a + sz + (d if m.group(1) == "+" else -d)
  
++
++_DISC_CODE = None
++_DISC_TEXT_LO = 0
++_DISC_BASE = 0
++_JTAB_ANY = re.compile(r"\[\w+ \+ \w+(?:\*[1248])? \+ (0x[0-9a-f]+)\]")
++def _discover_pdata_chunk(items):
++    lite = cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_64)
++    code = _DISC_CODE
++    text_lo = _DISC_TEXT_LO
++    base = _DISC_BASE
++    jtab = _JTAB_ANY
++    calls = set()
++    for s, e in items:
++        o = s - text_lo
++        stop = e
++        for (a, sz, mn, opst) in lite.disasm_lite(code[o:e - text_lo], s):
++            if a >= stop: break
++            if mn in ("mov", "movsxd", "movzx"):
++                tm = jtab.search(opst)
++                if tm:
++                    tab = base + int(tm.group(1), 16)
++                    if a < tab < stop: stop = tab
++            if mn == "lea":
++                t = lea_target(a, sz, opst)
++                if t is not None and not (s <= t < e): calls.add(t)
++                continue
++            if opst.startswith("0x") and (mn == "call" or mn[0] == "j"):
++                t = int(opst, 16)
++                if mn == "call" or not (s <= t < e):
++                    calls.add(t)
++    return calls
++
+ # ---------------- whole-program translation ----------------
+ class Translator:
+     def __init__(self, path, base=None):
+@@ -1357,25 +1419,20 @@ class Translator:
+         # boundary of a neighbouring leaf function would become a start that cuts that function in two. The sweep stops
+         # at the first table the function's own dispatch code names ([base + index*4 + rva], or the byte table of a
+         # two-level switch, [base + index + rva]).
+-        JTAB_ANY = re.compile(r"\[\w+ \+ \w+(?:\*[1248])? \+ (0x[0-9a-f]+)\]")
+-        for s, (e, u) in pe.pdata.items():
+-            o = s - pe.text_lo
+-            stop = e
+-            for (a, sz, mn, opst) in lite.disasm_lite(code[o:e - pe.text_lo], s):
+-                if a >= stop: break
+-                if mn in ("mov", "movsxd", "movzx"):
+-                    tm = JTAB_ANY.search(opst)
+-                    if tm:
+-                        tab = pe.base + int(tm.group(1), 16)
+-                        if a < tab < stop: stop = tab
+-                if mn == "lea":
+-                    t = lea_target(a, sz, opst)
+-                    if t is not None and not (s <= t < e): calls.add(t)
+-                    continue
+-                if opst.startswith("0x") and (mn == "call" or mn[0] == "j"):
+-                    t = int(opst, 16)
+-                    if mn == "call" or not (s <= t < e):   # tail jumps leaving the function
+-                        calls.add(t)
++        global _DISC_CODE, _DISC_TEXT_LO, _DISC_BASE
++        _DISC_CODE, _DISC_TEXT_LO, _DISC_BASE = code, pe.text_lo, pe.base
++        pdata_items = [(s, e) for s, (e, _u) in pe.pdata.items()]
++        ncpu = os.cpu_count() or 1
++        if len(pdata_items) >= 2000 and ncpu > 1:
++            nchunks = ncpu * 4
++            step = (len(pdata_items) + nchunks - 1) // nchunks
++            slices = [pdata_items[k:k + step] for k in range(0, len(pdata_items), step)]
++            with mp.get_context("fork").Pool(ncpu) as pool:
++                for cpart in pool.imap_unordered(_discover_pdata_chunk, slices):
++                    calls |= cpart
++        else:
++            calls |= _discover_pdata_chunk(pdata_items)
++        _DISC_CODE = None
+         for t in calls:
+             if pe.is_code(t) and (t in pe.pdata or not inside(t)):
+                 starts.add(t)
+@@ -1384,15 +1441,32 @@ class Translator:
+         # Byte scan: the import thunks (jmp [slot]) have no .pdata, so a per-function sweep would not see them.
+         sj_slots = {a for a, n in pe.iat.items() if n.split("!")[-1] in ("__intrinsic_setjmp", "_setjmp", "setjmp")}
+         sj_targets = self.setjmp_thunks
+-        for i in range(len(code) - 6):
+-            if code[i] == 0xFF and code[i + 1] == 0x25:   # jmp qword ptr [rip+disp32]
+-                if pe.text_lo + i + 6 + struct.unpack_from("<i", code, i + 2)[0] in sj_slots: sj_targets.add(pe.text_lo + i)
+-        for i in range(len(code) - 5):
+-            if code[i] == 0xE8:   # call rel32
+-                t = pe.text_lo + i + 5 + struct.unpack_from("<i", code, i + 1)[0]
+-                if t in sj_targets: starts.add(pe.text_lo + i + 5); self.setjmp_conts.add(pe.text_lo + i + 5)
+-            elif code[i] == 0xFF and code[i + 1] == 0x15:   # call qword ptr [rip+disp32]
+-                if pe.text_lo + i + 6 + struct.unpack_from("<i", code, i + 2)[0] in sj_slots: starts.add(pe.text_lo + i + 6); self.setjmp_conts.add(pe.text_lo + i + 6)
++        if sj_slots:
++            lim6 = len(code) - 6
++            pos = 0
++            while True:
++                i = code.find(b"\xff\x25", pos)
++                if i < 0 or i >= lim6: break
++                if pe.text_lo + i + 6 + struct.unpack_from("<i", code, i + 2)[0] in sj_slots:
++                    sj_targets.add(pe.text_lo + i)
++                pos = i + 1
++            if sj_targets:
++                lim5 = len(code) - 5
++                pos = 0
++                while True:
++                    i = code.find(b"\xe8", pos)
++                    if i < 0 or i >= lim5: break
++                    t = pe.text_lo + i + 5 + struct.unpack_from("<i", code, i + 1)[0]
++                    if t in sj_targets:
++                        starts.add(pe.text_lo + i + 5); self.setjmp_conts.add(pe.text_lo + i + 5)
++                    pos = i + 1
++            pos = 0
++            while True:
++                i = code.find(b"\xff\x15", pos)
++                if i < 0 or i >= lim6: break
++                if pe.text_lo + i + 6 + struct.unpack_from("<i", code, i + 2)[0] in sj_slots:
++                    starts.add(pe.text_lo + i + 6); self.setjmp_conts.add(pe.text_lo + i + 6)
++                pos = i + 1
+         if self.setjmp_conts: print("setjmp continuations: %d" % len(self.setjmp_conts))
+         # C++ catch: a function with a __CxxFrameHandler3 try block keeps a host jmp_buf for its frame (rt_eh_site),
+         # and the address each catch block (a funclet) returns, where the function goes on after the catch, becomes a
+@@ -1579,35 +1653,39 @@ def write_if_changed(path, text):
+ def write_module_tables(outdir, module, pe, allimp):
+     """A DLL: the same tables, file-local, behind one GModule that registers itself at startup."""
+     m = cname(module)
+-    with open(os.path.join(outdir, "tables.c"), "w") as f:
+-        f.write('#include "cpu.h"\n#include "tables.h"\n#include "funcs.h"\n')
+-        f.write("static const GFunc funcs[] = {\n")
+-        f.write("".join("  {0x%xull, F_%x},\n" % (a, a) for a in sorted(TR.funcs_set)))
+-        f.write("};\n")
+-        for n in allimp:
+-            f.write('__attribute__((weak)) void I_%s(CPU *c) { unimpl_import(c, "%s"); }\n' % (cname(n), n))
+-        f.write("static const GImport imports[] = {\n")
+-        f.write("".join('  {0x%xull, "%s", I_%s},\n' % (a, n, cname(n)) for a, n in sorted(pe.iat.items())))
+-        f.write("  {0, 0, 0}\n};\n")
+-        f.write("static const GSection sections[] = {\n")
+-        f.write("".join('  {"%s", 0x%xull, 0x%x, 0x%x, 0x%x, 0x%x},\n' % s for s in pe.sections))
+-        f.write("};\n")
+-        # relocated slots: the loader adds `delta` to these after reading the file (only when rebased)
+-        rel = pe.relocs if pe.delta else []
+-        f.write("static const uint64_t relocs[] = {\n%s  0\n};\n" % "".join("  0x%xull,\n" % r for r in rel))
+-        f.write('const GModule gmod_%s = { "%s", funcs, %d, imports, %d, sections, %d, 0x%xull, 0x%xull, 0x%xull, relocs, %d, %dll };\n'
+-                % (m, module.lower(), len(TR.funcs_set), len(pe.iat), len(pe.sections), pe.base, pe.size, pe.entry, len(rel), pe.delta))
+-        if pe.tls:   # static TLS: the runtime assigns the index and gives every thread a copy of the template
+-            t = pe.tls
+-            f.write("void rt_register_module_tls(const GModule *m, uint64_t start, uint64_t end, uint64_t index, uint32_t zero);\n")
+-            f.write("__attribute__((constructor)) static void register_tls(void) { rt_register_module_tls(&gmod_%s, 0x%xull, 0x%xull, 0x%xull, %d); }\n"
+-                    % (m, t["start"], t["end"], t["index"], t["zero"]))
+-        # exports called through another module's import table (I_<dll>_dll_<name>): load the DLL on first use, then run the code
+-        dll = module.lower() + ".dll"
+-        for name, addr in sorted(pe.exports.items()):
+-            if name.startswith("#"): continue
+-            f.write("void I_%s(CPU *c) { rt_module_call(c, &gmod_%s, 0x%xull); }\n" % (cname(dll + "!" + name), m, addr))
+-        f.write("__attribute__((constructor)) static void register_module(void) { rt_register_module(&gmod_%s); }\n" % m)
++    out = ['#include "cpu.h"\n#include "tables.h"\n#include "funcs.h"\n', "static const GFunc funcs[] = {\n"]
++    out.append("".join("  {0x%xull, F_%x},\n" % (a, a) for a in sorted(TR.funcs_set)))
++    out.append("};\n")
++    for n in allimp:
++        out.append('__attribute__((weak)) void I_%s(CPU *c) { unimpl_import(c, "%s"); }\n' % (cname(n), n))
++    out.append("static const GImport imports[] = {\n")
++    out.append("".join('  {0x%xull, "%s", I_%s},\n' % (a, n, cname(n)) for a, n in sorted(pe.iat.items())))
++    out.append("  {0, 0, 0}\n};\n")
++    out.append("static const GSection sections[] = {\n")
++    out.append("".join('  {"%s", 0x%xull, 0x%x, 0x%x, 0x%x, 0x%x},\n' % s for s in pe.sections))
++    out.append("};\n")
++    # relocated slots: the loader adds `delta` to these after reading the file (only when rebased)
++    rel = pe.relocs if pe.delta else []
++    out.append("static const uint64_t relocs[] = {\n%s  0\n};\n" % "".join("  0x%xull,\n" % r for r in rel))
++    out.append('const GModule gmod_%s = { "%s", funcs, %d, imports, %d, sections, %d, 0x%xull, 0x%xull, 0x%xull, relocs, %d, %dll };\n'
++               % (m, module.lower(), len(TR.funcs_set), len(pe.iat), len(pe.sections), pe.base, pe.size, pe.entry, len(rel), pe.delta))
++    if pe.tls:   # static TLS: the runtime assigns the index and gives every thread a copy of the template
++        t = pe.tls
++        out.append("void rt_register_module_tls(const GModule *m, uint64_t start, uint64_t end, uint64_t index, uint32_t zero);\n")
++        out.append("__attribute__((constructor)) static void register_tls(void) { rt_register_module_tls(&gmod_%s, 0x%xull, 0x%xull, 0x%xull, %d); }\n"
++                   % (m, t["start"], t["end"], t["index"], t["zero"]))
++    # exports called through another module's import table (I_<dll>_dll_<name>): load the DLL on first use, then call directly
++    dll = module.lower() + ".dll"
++    out.append("static int gmod_%s_ready;\n" % m)
++    for name, addr in sorted(pe.exports.items()):
++        if name.startswith("#"): continue
++        if addr in TR.funcs_set:
++            out.append("void I_%s(CPU *c) { if (__builtin_expect(!__atomic_load_n(&gmod_%s_ready, __ATOMIC_ACQUIRE), 0)) rt_module_ensure(c, &gmod_%s, &gmod_%s_ready); F_%x(c); c->rsp -= 8; }\n"
++                       % (cname(dll + "!" + name), m, m, m, addr))
++        else:
++            out.append("void I_%s(CPU *c) { rt_module_call(c, &gmod_%s, 0x%xull); }\n" % (cname(dll + "!" + name), m, addr))
++    out.append("__attribute__((constructor)) static void register_module(void) { rt_register_module(&gmod_%s); }\n" % m)
++    write_if_changed(os.path.join(outdir, "tables.c"), "".join(out))
+ 
+ 
+ def main():
+@@ -1638,7 +1716,20 @@ def main():
+     os.makedirs(outdir, exist_ok=True)
+     stale = {f for f in os.listdir(outdir) if f.startswith("code_") and f.endswith(".c")}
+     per = 300
+-    chunks = [order[k:k + per] for k in range(0, len(order), per)]
++    max_bytes = 160 * 1024
++    fsize = {a: sum(hi - lo for lo, hi in TR.regions[a]) for a in order}
++    chunks = []
++    cur, cur_bytes = [], 0
++    for a in order:
++        sz = fsize[a]
++        if cur and (len(cur) >= per or cur_bytes + sz > max_bytes):
++            chunks.append((cur_bytes, cur))
++            cur, cur_bytes = [], 0
++        cur.append(a); cur_bytes += sz
++    if cur: chunks.append((cur_bytes, cur))
++    # Compile heaviest chunks first so multi-core builds have no tail stragglers.
++    chunks.sort(key=lambda x: -x[0])
++    chunks = [c for _, c in chunks]
+     unsup = collections.Counter(); imps = set()
+     with mp.get_context("fork").Pool(jobs) as pool:
+         for n, (bodies, u, im) in enumerate(pool.imap(_work, chunks)):
+@@ -1651,39 +1742,44 @@ def main():
+     # unsupported counts from workers are cumulative per worker process; report the max view
+     pe = TR.pe
+     allimp = sorted(set(pe.iat.values()))
+-    with open(os.path.join(outdir, "funcs.h"), "w") as f:
+-        f.write("#pragma once\n")
++    write_if_changed(os.path.join(outdir, "pch.h"), '#include "cpu.h"\n#include "funcs.h"\n')
++    funcs_out = [
++        "#pragma once\n",
+         # setjmp sites: the host setjmp runs in the translated caller's frame; longjmp (runtime) restores the guest
+         # registers saved here and jumps back, and the site then returns its value in rax
+-        f.write("#include <setjmp.h>\njmp_buf *rt_sj_prepare(CPU *c);\nvoid rt_sj_resumed(CPU *c);\n"
+-                "#define rt_setjmp_site(c) do { if (setjmp(*rt_sj_prepare(c))) rt_sj_resumed(c); } while (0)\n")
++        "#include <setjmp.h>\njmp_buf *rt_sj_prepare(CPU *c);\nvoid rt_sj_resumed(CPU *c);\n"
++        "#define rt_setjmp_site(c) do { if (setjmp(*rt_sj_prepare(c))) rt_sj_resumed(c); } while (0)\n",
+         # catch sites: a function with a try block, entered again here when one of its catch blocks has run; it then
+         # finishes in the catch continuation, which returns for it (runtime/cxxeh.c)
+-        f.write("jmp_buf *rt_eh_prepare(CPU *c);\nvoid rt_eh_resumed(CPU *c);\n"
+-                "#define rt_eh_site(c) do { if (_setjmp(*rt_eh_prepare(c))) { rt_eh_resumed(c); return; } } while (0)\n")
+-        f.write("".join("void F_%x(CPU *c);\n" % a for a in sorted(TR.funcs_set)))
+-        f.write("".join("void I_%s(CPU *c);\n" % cname(n) for n in allimp))
++        "jmp_buf *rt_eh_prepare(CPU *c);\nvoid rt_eh_resumed(CPU *c);\n"
++        "#define rt_eh_site(c) do { if (_setjmp(*rt_eh_prepare(c))) { rt_eh_resumed(c); return; } } while (0)\n",
++        "".join("void F_%x(CPU *c);\n" % a for a in sorted(TR.funcs_set)),
++        "".join("void I_%s(CPU *c);\n" % cname(n) for n in allimp),
++    ]
++    write_if_changed(os.path.join(outdir, "funcs.h"), "".join(funcs_out))
+     if module:
+         write_module_tables(outdir, module, pe, allimp)
+         print("translated %d functions (module %s), %d imports referenced" % (len(order), module, len(imps)))
+         print("UNSUPPORTED:", dict(unsup.most_common(60)))
+         return
+-    with open(os.path.join(outdir, "tables.c"), "w") as f:
+-        f.write('#include "cpu.h"\n#include "tables.h"\n#include "funcs.h"\n')
+-        f.write("const GFunc gfuncs[] = {\n")
+-        f.write("".join("  {0x%xull, F_%x},\n" % (a, a) for a in sorted(TR.funcs_set)))
+-        f.write("};\nconst int ngfuncs = %d;\n" % len(TR.funcs_set))
+-        for n in allimp:
+-            f.write('__attribute__((weak)) void I_%s(CPU *c) { unimpl_import(c, "%s"); }\n' % (cname(n), n))
+-        f.write("const GImport gimports[] = {\n")
+-        f.write("".join('  {0x%xull, "%s", I_%s},\n' % (a, n, cname(n)) for a, n in sorted(pe.iat.items())))
+-        f.write("};\nconst int ngimports = %d;\n" % len(pe.iat))
+-        f.write("const GSection gsections[] = {\n")
+-        f.write("".join('  {"%s", 0x%xull, 0x%x, 0x%x, 0x%x, 0x%x},\n' % s for s in pe.sections))
+-        f.write("};\nconst int ngsections = %d;\n" % len(pe.sections))
+-        f.write("const uint64_t gimage_base = 0x%xull, gimage_size = 0x%xull, gentry = 0x%xull;\n" % (pe.base, pe.size, pe.entry))
+-        t = pe.tls or dict(start=0, end=0, index=0, callbacks=[], zero=0)
+-        f.write("const uint64_t gtls_start = 0x%xull, gtls_end = 0x%xull, gtls_index = 0x%xull;\n" % (t["start"], t["end"], t["index"]))
++    tbl = [
++        '#include "cpu.h"\n#include "tables.h"\n#include "funcs.h"\n',
++        "const GFunc gfuncs[] = {\n",
++        "".join("  {0x%xull, F_%x},\n" % (a, a) for a in sorted(TR.funcs_set)),
++        "};\nconst int ngfuncs = %d;\n" % len(TR.funcs_set),
++    ]
++    for n in allimp:
++        tbl.append('__attribute__((weak)) void I_%s(CPU *c) { unimpl_import(c, "%s"); }\n' % (cname(n), n))
++    tbl.append("const GImport gimports[] = {\n")
++    tbl.append("".join('  {0x%xull, "%s", I_%s},\n' % (a, n, cname(n)) for a, n in sorted(pe.iat.items())))
++    tbl.append("};\nconst int ngimports = %d;\n" % len(pe.iat))
++    tbl.append("const GSection gsections[] = {\n")
++    tbl.append("".join('  {"%s", 0x%xull, 0x%x, 0x%x, 0x%x, 0x%x},\n' % s for s in pe.sections))
++    tbl.append("};\nconst int ngsections = %d;\n" % len(pe.sections))
++    tbl.append("const uint64_t gimage_base = 0x%xull, gimage_size = 0x%xull, gentry = 0x%xull;\n" % (pe.base, pe.size, pe.entry))
++    t = pe.tls or dict(start=0, end=0, index=0, callbacks=[], zero=0)
++    tbl.append("const uint64_t gtls_start = 0x%xull, gtls_end = 0x%xull, gtls_index = 0x%xull;\n" % (t["start"], t["end"], t["index"]))
++    write_if_changed(os.path.join(outdir, "tables.c"), "".join(tbl))
+     print("translated %d functions (%d native), %d imports referenced" % (len(order), len(NATIVE), len(imps)))
+     print("UNSUPPORTED:", dict(unsup.most_common(60)))
  

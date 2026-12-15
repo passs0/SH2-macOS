@@ -26,7 +26,7 @@ enum { VERTEX_BUFFER0 = 6, STAGE_IN_ATTRIBUTE0 = 11, ZERO_BUFFER = 6 + 17 };   /
 // - Loaded shards are immutable (lock-free parallel lookup across all threads).
 // - Active write buckets are detached under a brief mutex and serialized on a background thread with ZERO locks held,
 //   so serialization never stalls the game or render threads.
-enum { AR_SHARD_MAX_PSOS = 2000, AR_MAX_SHARDS = 36, AR_IDLE_MIN_PSOS = 250 };
+enum { AR_SHARD_MAX_PSOS = 2000, AR_MAX_SHARDS = 36, AR_IDLE_MIN_PSOS = 250, AR_STRIPES = 4 };
 static const uint64_t AR_IDLE_NS = 10000000000ULL;   // 10 s idle before flushing a >=250 PSO partial shard
 
 typedef struct ArBucket {
@@ -40,10 +40,10 @@ typedef struct ArBucket {
 static _Atomic uint64_t g_made, g_refused, g_missing, c_made, c_refused, c_missing, nanos;
 static _Atomic uint64_t ar_hits, ar_misses, ar_last_add_ns;
 static _Atomic int ar_stopping, ar_next_shard;
-static int ar_enabled, ar_saver_started, ar_queued_count;
+static int ar_enabled, ar_saver_started, ar_queued_count, ar_active_stripes;
 static char ar_dir[1024];
 static NSArray<id<MTLBinaryArchive>> *ar_readonly;   // immutable snapshot array (pointer swap guarded by ar_mu)
-static ArBucket *ar_cur, *ar_save_head, *ar_save_tail;
+static ArBucket *ar_cur[AR_STRIPES], *ar_save_head, *ar_save_tail;
 static pthread_mutex_t ar_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ar_cond = PTHREAD_COND_INITIALIZER;
 static pthread_t ar_saver_th;
@@ -101,6 +101,19 @@ static void archive_save_bucket(ArBucket *b) {
     free(b);
 }
 
+static void archive_enqueue_stripes(void) {
+    for (int i = 0; i < AR_STRIPES; i++) {
+        ArBucket *b = ar_cur[i];
+        if (!b) continue;
+        ar_cur[i] = NULL;
+        ar_active_stripes--;
+        b->next = NULL;
+        if (ar_save_tail) ar_save_tail->next = b; else ar_save_head = b;
+        ar_save_tail = b;
+        ar_queued_count++;
+    }
+}
+
 static void *archive_saver(void *arg) {
     (void)arg;
     pthread_setname_np("PipelineArchiveSaver");
@@ -118,25 +131,23 @@ static void *archive_saver(void *arg) {
             continue;
         }
         if (ar_stopping) {
-            if (ar_cur) {
-                ArBucket *b = ar_cur;
-                ar_cur = NULL;
-                pthread_mutex_unlock(&ar_mu);
-                archive_save_bucket(b);
-                pthread_mutex_lock(&ar_mu);
+            if (ar_active_stripes > 0) {
+                archive_enqueue_stripes();
                 continue;
             }
             break;
         }
-        if (ar_cur && atomic_load(&ar_cur->added) >= AR_IDLE_MIN_PSOS) {
+        if (ar_active_stripes > 0) {
             uint64_t last = atomic_load(&ar_last_add_ns);
             if (last && (now() - last) >= AR_IDLE_NS) {
-                ArBucket *b = ar_cur;
-                ar_cur = NULL;
-                pthread_mutex_unlock(&ar_mu);
-                archive_save_bucket(b);
-                pthread_mutex_lock(&ar_mu);
-                continue;
+                uint32_t total = 0;
+                for (int i = 0; i < AR_STRIPES; i++) {
+                    if (ar_cur[i]) total += atomic_load(&ar_cur[i]->added);
+                }
+                if (total >= AR_IDLE_MIN_PSOS) {
+                    archive_enqueue_stripes();
+                    continue;
+                }
             }
         }
         struct timespec ts;
@@ -237,23 +248,34 @@ static NSArray<id<MTLBinaryArchive>> *archive_readonly_snapshot(void) {
 
 static ArBucket *archive_acquire_writer(id<MTLDevice> mtl) {
     pthread_mutex_lock(&ar_mu);
-    if (ar_stopping || (ar_next_shard + ar_queued_count) >= AR_MAX_SHARDS) {
+    if (ar_stopping) {
         pthread_mutex_unlock(&ar_mu);
         return NULL;
     }
-    if (!ar_cur) {
-        MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
-        id<MTLBinaryArchive> fresh = [mtl newBinaryArchiveWithDescriptor:ad error:nil];
-        if (!fresh) { pthread_mutex_unlock(&ar_mu); return NULL; }
-        ArBucket *nb = calloc(1, sizeof *nb);
-        nb->ar = (void *)CFBridgingRetain(fresh);
-        ar_cur = nb;
+    uintptr_t tid = (uintptr_t)pthread_self();
+    unsigned st = (unsigned)((tid >> 4) ^ (tid >> 12)) & (AR_STRIPES - 1);
+    ArBucket *b = ar_cur[st];
+    if (!b) {
+        if ((ar_next_shard + ar_queued_count + ar_active_stripes) >= AR_MAX_SHARDS) {
+            for (unsigned i = 0; i < AR_STRIPES; i++) {
+                if (ar_cur[i]) { st = i; b = ar_cur[i]; break; }
+            }
+            if (!b) { pthread_mutex_unlock(&ar_mu); return NULL; }
+        } else {
+            MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
+            id<MTLBinaryArchive> fresh = [mtl newBinaryArchiveWithDescriptor:ad error:nil];
+            if (!fresh) { pthread_mutex_unlock(&ar_mu); return NULL; }
+            b = calloc(1, sizeof *b);
+            b->ar = (void *)CFBridgingRetain(fresh);
+            ar_cur[st] = b;
+            ar_active_stripes++;
+        }
     }
-    ArBucket *b = ar_cur;
     b->reserved++;
     atomic_fetch_add(&b->writers, 1);
     if (b->reserved >= AR_SHARD_MAX_PSOS) {
-        ar_cur = NULL;
+        ar_cur[st] = NULL;
+        ar_active_stripes--;
         b->next = NULL;
         if (ar_save_tail) ar_save_tail->next = b; else ar_save_head = b;
         ar_save_tail = b;
@@ -325,6 +347,8 @@ static id<MTLComputePipelineState> make_compute_pso(id<MTLDevice> mtl, id<MTLFun
 // blending) is a variant of the function: the converter leaves that choice to a function constant.
 static id<MTLFunction> function(RnRes *r, int dual) {
     void **slot = dual ? &r->fn_dual : &r->fn;
+    void *cached = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (cached) return (__bridge id<MTLFunction>)cached;
     @synchronized ((__bridge id)r->obj) {
         if (!*slot) {
             MTLFunctionDescriptor *fd = [MTLFunctionDescriptor functionDescriptor];
@@ -337,11 +361,12 @@ static id<MTLFunction> function(RnRes *r, int dual) {
             }
             NSError *fe = nil;
             id<MTLFunction> f = [(__bridge id<MTLLibrary>)r->obj newFunctionWithDescriptor:fd error:&fe];
-            if (f) *slot = (void *)CFBridgingRetain(f);
+            if (f) __atomic_store_n(slot, (void *)CFBridgingRetain(f), __ATOMIC_RELEASE);
             if (!f) { static _Atomic int n; if (n++ < 6) RN_LOG("no Metal function for shader %s: %s\n", ((RnShader *)r->data)->entry, fe.localizedDescription.UTF8String); }
         }
+        cached = *slot;
     }
-    return (__bridge id<MTLFunction>)*slot;
+    return (__bridge id<MTLFunction>)cached;
 }
 
 static int int_format(MTLPixelFormat f) {

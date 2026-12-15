@@ -82,6 +82,10 @@ for t in clang make python3 codesign ar; do
     command -v "$t" >/dev/null 2>&1 || die "'$t' was not found. Install Apple's Command Line Tools: xcode-select --install"
 done
 [[ "$(uname -m)" == "arm64" ]] || die "this build targets Apple Silicon Macs"
+if [[ ! -d "$ROOT/framework/runtime" ]]; then
+    echo "==> Initializing Recomp-Framework submodule"
+    git -C "$ROOT" submodule update --init --recursive
+fi
 
 MSC_DIR="${MSC:-$([[ -d "$ROOT/prebuilt/metal-shaderconverter/include" ]] && echo "$ROOT/prebuilt/metal-shaderconverter" || echo "/usr/local")}"
 [[ -f "$MSC_DIR/include/metal_irconverter/metal_irconverter.h" ]] || die "Metal Shader Converter was not found in $MSC_DIR (install from https://developer.apple.com/metal/shader-converter/ or set MSC=<prefix>)"
@@ -147,7 +151,7 @@ done
 
 step 4 "Translating the game's code to C (about 3 minutes, 2.4 GB)"
 make -s gen
-make -s gen-dll
+make -s -j"$(sysctl -n hw.ncpu)" gen-dll
 
 step 5 "Compiling (about 15 minutes on a 10-core Mac)"
 make -s -j"$(sysctl -n hw.ncpu)" boot
@@ -169,6 +173,7 @@ if [[ "${SH2_BUNDLE_FSR4:-1}" == "1" ]]; then
     if [[ ( ! -f "$FSR4_HOOK_LOCAL" || ! -d "$FSR4_ASSETS_LOCAL" ) && -d "/Applications/FSR4Mac.app" ]]; then
         FSR4_HOOK_LOCAL="/Applications/FSR4Mac.app/Contents/Resources/CrossOver/libfsr4hook.dylib"
         FSR4_ASSETS_LOCAL="/Applications/FSR4Mac.app/Contents/Resources/NativeRuntime"
+        [[ -d "$FSR4_ANR_LOCAL" || ! -d "/Applications/FSR4Mac.app/Contents/Resources/ANR" ]] || FSR4_ANR_LOCAL="/Applications/FSR4Mac.app/Contents/Resources/ANR"
     fi
     if [[ ! -f "$FSR4_HOOK_LOCAL" || ! -d "$FSR4_ASSETS_LOCAL" ]]; then
         mkdir -p "$FSR4_CACHE"
@@ -180,9 +185,11 @@ if [[ "${SH2_BUNDLE_FSR4:-1}" == "1" ]]; then
             if [[ -n "$FSR4_APP" ]]; then
                 FSR4_HOOK_LOCAL="$FSR4_APP/Contents/Resources/CrossOver/libfsr4hook.dylib"
                 FSR4_ASSETS_LOCAL="$FSR4_APP/Contents/Resources/NativeRuntime"
+                [[ -d "$FSR4_ANR_LOCAL" || ! -d "$FSR4_APP/Contents/Resources/ANR" ]] || FSR4_ANR_LOCAL="$FSR4_APP/Contents/Resources/ANR"
             fi
         fi
     fi
+    [[ -d "$FSR4_ANR_LOCAL" || ! -d "/Applications/FSR4Mac.app/Contents/Resources/ANR" ]] || FSR4_ANR_LOCAL="/Applications/FSR4Mac.app/Contents/Resources/ANR"
     if [[ -f "$FSR4_HOOK_LOCAL" && -d "$FSR4_ASSETS_LOCAL" ]]; then
         mkdir -p "$APP_OUT/Contents/Frameworks" "$APP_OUT/Contents/Resources/FSR4/BottleRuntime"
         cp -f "$FSR4_HOOK_LOCAL" "$APP_OUT/Contents/Frameworks/libfsr4hook.dylib"
@@ -196,6 +203,7 @@ if [[ "${SH2_BUNDLE_FSR4:-1}" == "1" ]]; then
         fi
     fi
 fi
+rm -rf "$FSR4_CACHE"
 if [[ "${SH2_SELF_CONTAINED:-1}" == "1" ]]; then
     mkdir -p "$APP_OUT/Contents/Resources/game"
     cp -Rc "$GAME/." "$APP_OUT/Contents/Resources/game/" 2>/dev/null \

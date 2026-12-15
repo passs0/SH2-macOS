@@ -178,15 +178,17 @@ static void create(CPU *c, int slot, const char *stage) {
             while (o + 32 <= n && memcmp(code + o, "DXBC", 4)) o++;
             uint32_t size = o + 32 <= n ? rd32(G(code + o + 24)) : 0;
             if (size && o + size <= n) lib = convert(code + o, size, name, sh, &lib_size, slot == 12, slot == 12 || slot == 18);
-            if (!lib && size && o + size <= n && slot != 12) {      // a wave size other than 32, asked for but not used: without the attribute
-                extern void *rn_dxil_without_wave_size(const void *dxil, size_t size, size_t *out_size);
-                size_t fn = 0; void *fixed = rn_dxil_without_wave_size(code + o, size, &fn);
-                if (fixed) { lib = convert(fixed, fn, name, sh, &lib_size, 0, slot == 18); free(fixed); if (lib) nwave_fixed++; }
+            if (!lib && size && o + size <= n && slot != 12) {      // a wave size other than 32, asked for but not used: single-pass strip + NaN guard
+                extern void *rn_dxil_fix(const void *dxil, size_t size, int strip_wave, int nan_guard, size_t *out_size);
+                size_t fn = 0;
+                void *fixed = rn_dxil_fix(code + o, size, 1, (slot == 18) && (rn_ir_flags() & RN_IR_NAN_SAFE), &fn);
+                if (fixed) { lib = convert(fixed, fn, name, sh, &lib_size, 0, 0); free(fixed); if (lib) nwave_fixed++; }
             }
             if (lib) { nconverted++; write_file(lp, lib, lib_size); write_file(rp, sh, sizeof *sh); }
             else {
                 nfailed++; free(sh); sh = NULL;
-                const char *fd = getenv("RT_RN_DUMP_FAILED");      // =folder: the DXIL of each shader that does not convert
+                static const char *fd; static int fd_init;
+                if (!fd_init) { fd = getenv("RT_RN_DUMP_FAILED"); fd_init = 1; }   // =folder: the DXIL of each shader that does not convert
                 if (fd && size) { char p[1200]; snprintf(p, sizeof p, "%s/%s.%s.dxil", fd, name, stage); write_file(p, code + o, size); }
             }
         }

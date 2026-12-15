@@ -273,11 +273,12 @@ static int streaming_pool_mb(void) {
 }
 static void apply_tuning(CPU *c) {
     // Only visually-neutral memory/overhead tuning by default so SH2's lighting, shadows, and atmosphere stay authentic.
-    char buf[256];
+    char buf[384];
     snprintf(buf, sizeof buf,
              "r.Streaming.PoolSize=%d,r.Streaming.LimitPoolSizeToVRAM=1,"
              "r.RenderTargetPoolMin=300,r.CreateShadersOnLoad=0,"
-             "r.ShaderPipelineCache.BatchTime=1.5,r.LensFlareQuality=0",
+             "r.ShaderPipelineCache.BatchTime=50.0,r.ShaderPipelineCache.BackgroundBatchTime=1.5,"
+             "r.LensFlareQuality=0",
              streaming_pool_mb());
     apply(c, buf);
 }
@@ -324,7 +325,7 @@ static void rhi_Tick(CPU *c) {
     apply(c, "r.FidelityFX.FSR3.UseRHI=1,r.FidelityFX.FSR3.UseNativeDX12=0");
     // Visually-neutral Apple Silicon memory & hitch tuning:
     // - Scale texture streaming pool (1024 / 1536 / 2048 MB) to system RAM & clamp to VRAM budget.
-    // - Bound render target pool, disable bulk shader-on-load spikes, limit PSO cache batch time, disable LensFlare.
+    // - Bound render target pool, disable bulk shader-on-load spikes, fast startup PSO batching (50 ms) with low gameplay background cap (1.5 ms), disable LensFlare.
     apply_tuning(c);
     apply_streaming(c);
     { const char *d = getenv("RT_RN_DETAIL");

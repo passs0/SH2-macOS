@@ -101,7 +101,7 @@ if [[ -z "$DXC_DIR" ]]; then
     VULKAN_ZIP="$DXC_CACHE/vulkansdk-macos-$VULKAN_VER.zip"
     curl -fL "https://sdk.lunarg.com/sdk/download/$VULKAN_VER/mac/vulkansdk-macos-$VULKAN_VER.zip" -o "$VULKAN_ZIP"
     ditto -x -k "$VULKAN_ZIP" "$DXC_CACHE/unpacked"
-    VULKAN_APP=$(find "$DXC_CACHE/unpacked" -maxdepth 2 -name "vulkansdk-macos*.app" -type d | head -n 1 || true)
+    VULKAN_APP=$(find "$DXC_CACHE/unpacked" -maxdepth 2 -iname "vulkansdk-macos*.app" -type d | head -n 1 || true)
     [[ -n "$VULKAN_APP" ]] || die "failed to unpack LunarG Vulkan SDK installer"
     VULKAN_BIN=$(find "$VULKAN_APP/Contents/MacOS" -maxdepth 1 -type f -perm +111 | head -n 1 || true)
     [[ -n "$VULKAN_BIN" ]] || die "LunarG Vulkan SDK installer binary not found"

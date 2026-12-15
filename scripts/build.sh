@@ -192,6 +192,7 @@ if [[ "${SH2_BUNDLE_FSR4:-1}" == "1" ]]; then
             printf 'schema=fsr4.fg.settings.v1\nmode=%s\n' "${SH2_ANR_MODE:-anr}" \
                 > "$APP_OUT/Contents/Resources/FSR4/dist/crossover/fg-settings.conf"
         fi
+        codesign --force --deep --sign - "$APP_OUT" >/dev/null 2>&1 || true
     fi
 fi
 if [[ "${SH2_NO_INSTALL:-0}" != "1" ]]; then

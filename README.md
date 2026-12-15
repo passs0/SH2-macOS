@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshot.jpg" width="680" alt="SILENT HILL 2 running natively on Apple Silicon" />
+  <img src="docs/screenshot.png" width="680" alt="SILENT HILL 2 running natively on Apple Silicon" />
 </p>
 
 ---

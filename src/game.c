@@ -50,6 +50,23 @@ __attribute__((constructor)) static void no_window_restoring(void) {
     CFPreferencesSetAppValue(CFSTR("NSQuitAlwaysKeepsWindows"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
 }
 
+// If game assets were bundled inside Contents/Resources/game, point SH2_GAME_DIR there so the .app is self-contained.
+__attribute__((constructor)) static void maybe_set_bundled_game_dir(void) {
+    if (getenv("SH2_GAME_DIR")) return;
+    char exe[PATH_MAX], res_game[PATH_MAX], paks[PATH_MAX];
+    uint32_t n = sizeof exe;
+    if (_NSGetExecutablePath(exe, &n) != 0) return;
+    char *slash = strrchr(exe, '/');
+    if (!slash) return;
+    *slash = 0; // Contents/MacOS
+    slash = strrchr(exe, '/');
+    if (!slash) return;
+    *slash = 0; // Contents
+    snprintf(res_game, sizeof res_game, "%s/Resources/game", exe);
+    snprintf(paks, sizeof paks, "%s/SHProto/Content/Paks", res_game);
+    if (access(paks, R_OK) == 0) setenv("SH2_GAME_DIR", res_game, 0);
+}
+
 // Automatically loads bundled pikandchute/fsr4-native-macos on macOS 26+ (falls back silently to stock MetalFX on macOS 15-25).
 // Preserves rn_draw.m's mfx_sanitize_* dark-edge guards and rn_viewport.m's MTLFXFrameInterpolator.
 __attribute__((constructor)) static void maybe_load_fsr4(void) {

@@ -192,13 +192,20 @@ if [[ "${SH2_BUNDLE_FSR4:-1}" == "1" ]]; then
             printf 'schema=fsr4.fg.settings.v1\nmode=%s\n' "${SH2_ANR_MODE:-anr}" \
                 > "$APP_OUT/Contents/Resources/FSR4/dist/crossover/fg-settings.conf"
         fi
-        codesign --force --deep --sign - "$APP_OUT" >/dev/null 2>&1 || true
     fi
 fi
+if [[ "${SH2_SELF_CONTAINED:-1}" == "1" ]]; then
+    mkdir -p "$APP_OUT/Contents/Resources/game"
+    cp -Rc "$GAME/." "$APP_OUT/Contents/Resources/game/" 2>/dev/null \
+        || cp -R "$GAME/." "$APP_OUT/Contents/Resources/game/"
+    rm -f "$HOME/Library/Application Support/sh2-recomp/game-dir.txt"
+fi
+codesign --force --deep --sign - "$APP_OUT" >/dev/null 2>&1 || true
 if [[ "${SH2_NO_INSTALL:-0}" != "1" ]]; then
     DEST="/Applications/SILENT HILL 2.app"
     rm -rf "$DEST"
-    cp -R "$ROOT/build/SILENT HILL 2.app" "$DEST"
+    cp -Rc "$ROOT/build/SILENT HILL 2.app" "$DEST" 2>/dev/null \
+        || cp -R "$ROOT/build/SILENT HILL 2.app" "$DEST"
     echo "Installed: $DEST"
 else
     echo "Built: $ROOT/build/SILENT HILL 2.app"

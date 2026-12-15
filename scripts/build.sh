@@ -74,6 +74,11 @@ for t in clang make python3 codesign ar; do
 done
 [[ "$(uname -m)" == "arm64" ]] || die "this build targets Apple Silicon Macs"
 
+MSC_DIR="${MSC:-$([[ -d "$ROOT/prebuilt/metal-shaderconverter/include" ]] && echo "$ROOT/prebuilt/metal-shaderconverter" || echo "/usr/local")}"
+[[ -f "$MSC_DIR/include/metal_irconverter/metal_irconverter.h" ]] || die "Metal Shader Converter was not found in $MSC_DIR (install from https://developer.apple.com/metal/shader-converter/ or set MSC=<prefix>)"
+DXC_DIR="${DXC:-$([[ -d "$ROOT/prebuilt/dxc/include" ]] && echo "$ROOT/prebuilt/dxc" || echo "/usr/local")}"
+[[ -f "$DXC_DIR/include/dxc/dxcapi.h" ]] || die "DirectX Shader Compiler was not found in $DXC_DIR (install the Vulkan SDK from https://vulkan.lunarg.com/sdk/home or set DXC=<prefix>)"
+
 step 2 "Verifying your copy of the game"
 sha_of() { shasum -a 256 "$GAME/$1" | awk '{print $1}'; }
 for pair in "$EXE_REL:$SHA_EXE" "$TBB_REL:$SHA_TBB"; do

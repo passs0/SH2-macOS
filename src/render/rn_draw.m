@@ -38,7 +38,7 @@ static struct {
     id<MTLBuffer> zeros;
     RnRes *pso; uint32_t stencil_ref;
     MTLRenderPassDescriptor *rp;           // the open pass's, with its load actions turned to Load: to open it again
-    struct { uint64_t buffer; uint32_t offset; } streams[17];
+    struct { uint64_t buffer; uint32_t offset; } streams[17]; uint32_t stream_mask;
     Stage st[ST_N];
     MTLViewport viewport; MTLScissorRect scissor; int scissor_on; uint32_t rt_w, rt_h;
 } X;
@@ -195,7 +195,10 @@ int rn_cmd_wait(uint64_t seq) {     // 0: given up (from another thread than the
         for (int i = 0; i < 5000 && seq > cb_committed; i++) usleep(100);
         if (seq > cb_committed) { static _Atomic int n; if (n++ < 8) RN_LOG("a wait for command buffer %llu from another thread than the RHI thread: not sent after half a second\n", (unsigned long long)seq); return 0; }
     }
-    else if (seq > cb_committed || getenv("RT_RN_WAIT_ALL") || getenv("RT_RN_WAIT_FRAME")) { rn_gpu_wait(); return 1; }      // (_FRAME: the split stays, the wait is for all)      // still being encoded: send it and wait
+    else {
+        static int wait_all = -1; if (wait_all < 0) wait_all = getenv("RT_RN_WAIT_ALL") || getenv("RT_RN_WAIT_FRAME");
+        if (seq > cb_committed || wait_all) { rn_gpu_wait(); return 1; }      // (_FRAME: the split stays, the wait is for all)      // still being encoded: send it and wait
+    }
     if (cb_seq - seq >= 64) { if (cb_done < seq) rn_gpu_wait(); return 1; }
     pthread_mutex_lock(&cb_mu);
     id<MTLCommandBuffer> b = cb_ring[seq & 63];
@@ -847,11 +850,13 @@ static void ctx_BeginRenderPass(CPU *c) {
 }
 static void ctx_EndRenderPass(CPU *c) {
     pass_open = 0;
+    static int wait_all = -1, no_merge = -1;
+    if (no_merge < 0) { no_merge = getenv("RT_RN_NO_MERGE") != NULL; wait_all = getenv("RT_RN_WAIT_ALL") != NULL; }
     // a pass with occlusion queries ends its command buffer: their results are there as soon as the GPU has run it,
     // not when it has run the whole frame (see rn_cmd_wait)
-    if (vis_pass && X.enc && prof <= 0 && !dump_dir && !watch && !getenv("RT_RN_WAIT_ALL")) { vis_pass = 0; rn_cmd_commit(nil, 0); return; }
-    if (X.enc && prof <= 0 && !dump_dir && !watch && !hud_split() && !getenv("RT_RN_NO_MERGE")) { X.open = X.made; return; }     // left open (see continues)
-    if (X.enc && prof == 1 && !vis_pass && !dump_dir && !watch && !getenv("RT_RN_NO_MERGE")) { X.open = X.made; prof_name(prof_pending, "pass"); return; }
+    if (vis_pass && X.enc && prof <= 0 && !dump_dir && !watch && !wait_all) { vis_pass = 0; rn_cmd_commit(nil, 0); return; }
+    if (X.enc && prof <= 0 && !dump_dir && !watch && !hud_split() && !no_merge) { X.open = X.made; return; }     // left open (see continues)
+    if (X.enc && prof == 1 && !vis_pass && !dump_dir && !watch && !no_merge) { X.open = X.made; prof_name(prof_pending, "pass"); return; }
     end_pass(); prof_cut("pass"); dump_pass();
 }
 
@@ -871,7 +876,7 @@ static void ctx_SetScissorRect(CPU *c) {
     X.scissor = (MTLScissorRect){ x0, y0, x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0 };
 }
 // void RHISetStreamSource(uint32 StreamIndex, FRHIBuffer *VertexBuffer, uint32 Offset)
-static void ctx_SetStreamSource(CPU *c) { if (A1 < 17) { X.streams[A1].buffer = A2; X.streams[A1].offset = (uint32_t)A3; } }
+static void ctx_SetStreamSource(CPU *c) { if (A1 < 17) { X.streams[A1].buffer = A2; X.streams[A1].offset = (uint32_t)A3; if (A2) X.stream_mask |= 1u << A1; else X.stream_mask &= ~(1u << A1); } }
 // The static uniform buffers go to the buffer indices of a shader whose layouts have a static slot, when its pipeline is set
 static void apply_statics(uint64_t shader, Stage *s) {
     RnRes *r = shader ? rn_res_find(shader) : NULL;
@@ -1166,7 +1171,7 @@ static int prepare(void) {
     RnRes *vs = rn_res_find(pl->vs), *ps = pl->ps ? rn_res_find(pl->ps) : NULL;
     if (!vs) { nskipped++; return 0; }
     // state the encoder already has from its last draw is not set again
-    static struct { uint32_t gen; void *pso, *ds; const void *rs; uint32_t stencil; int have_vp; MTLViewport vp; MTLScissorRect sc; } was;
+    static struct { uint32_t gen; void *pso, *ds; const void *rs; uint32_t stencil; int have_vp; MTLViewport vp; MTLScissorRect sc; void *vb_obj[17]; uint32_t vb_off[17]; int zeros_bound; } was;
     static int flip_init, flip_on; if (!flip_init) { flip_on = getenv("RT_RN_FLIP_VS") != NULL; flip_init = 1; }
     if (was.gen != enc_gen) { memset(&was, 0, sizeof was); was.gen = enc_gen; was.stencil = ~0u; }
     if (was.pso != X.pso->obj) { [X.enc setRenderPipelineState:(__bridge id<MTLRenderPipelineState>)X.pso->obj]; was.pso = X.pso->obj; }
@@ -1272,11 +1277,21 @@ static int prepare(void) {
         if (ps) bind_stage(ps->data, ps->srt, &X.st[ST_PIXEL], ST_PIXEL);
         return 1;
     }
-    for (int i = 0; i < 17; i++) {
-        RnRes *b = X.streams[i].buffer ? rn_res_find(X.streams[i].buffer) : NULL;
-        if (b && b->kind == RN_RES_BUFFER && b->obj) [X.enc setVertexBuffer:(__bridge id<MTLBuffer>)b->obj offset:X.streams[i].offset atIndex:VERTEX_BUFFER0 + i];
+    uint32_t mask = X.stream_mask;
+    while (mask) {
+        int i = __builtin_ctz(mask);
+        mask &= mask - 1;
+        RnRes *b = rn_res_find(X.streams[i].buffer);
+        uint32_t off = X.streams[i].offset;
+        if (b && b->kind == RN_RES_BUFFER && b->obj && (was.vb_obj[i] != b->obj || was.vb_off[i] != off)) {
+            [X.enc setVertexBuffer:(__bridge id<MTLBuffer>)b->obj offset:off atIndex:VERTEX_BUFFER0 + i];
+            was.vb_obj[i] = b->obj; was.vb_off[i] = off;
+        }
     }
-    [X.enc setVertexBuffer:X.zeros offset:0 atIndex:ZERO_BUFFER];
+    if (!was.zeros_bound) {
+        [X.enc setVertexBuffer:X.zeros offset:0 atIndex:ZERO_BUFFER];
+        was.zeros_bound = 1;
+    }
     bind_stage(vs->data, vs->srt, &X.st[ST_VERTEX], ST_VERTEX);
     if (ps) bind_stage(ps->data, ps->srt, &X.st[ST_PIXEL], ST_PIXEL);
     return 1;
@@ -1414,6 +1429,7 @@ static id<MTLComputeCommandEncoder> compute(void) {
     if (!X.cenc) { X.cenc = [rn_cmd() computeCommandEncoder]; enc_gen++; if (hud()) X.cenc.label = [NSString stringWithFormat:@"compute %.12s", X.cpso ? ({ RnRes *q = rn_res_find(((RnPipeline *)X.cpso->data)->cs); q ? q->name : "?"; }) : "clear"]; }
     return X.cenc;
 }
+static int mfx_role(const char *name);
 static RnRes *prepare_compute(void) {
     RnRes *cs = X.cpso && X.cpso->obj ? rn_res_find(((RnPipeline *)X.cpso->data)->cs) : NULL;
     RnShader *sh = cs ? cs->data : NULL;
@@ -1425,7 +1441,14 @@ static RnRes *prepare_compute(void) {
         ndispatch_skipped++; return NULL;
     }
     [compute() setComputePipelineState:(__bridge id<MTLComputePipelineState>)X.cpso->obj];
-    dbg_shader = cs->name; dump_ncs = 0; fix_lut = !strcmp(sh->entry, "OctahedralSolidAngleCS");
+    if (!(cs->cs_flags & 0x80)) {
+        uint8_t fl = 0x80;
+        if (!strcmp(sh->entry, "CS")) fl |= 1;
+        else if (!strcmp(sh->entry, "OctahedralSolidAngleCS")) fl |= 2;
+        cs->cs_flags = fl;
+        cs->mfx_role = (uint8_t)mfx_role(cs->name);
+    }
+    dbg_shader = cs->name; dump_ncs = 0; fix_lut = (cs->cs_flags & 2) != 0;
     bind_stage(cs->data, cs->srt, &X.st[ST_COMPUTE], ST_COMPUTE);
     return cs;
 }
@@ -1457,7 +1480,8 @@ static void fix_solid_angles(void) {
 }
 static void dump_compute(RnShader *sh) {
     if (fix_lut) fix_solid_angles();
-    const char *want = getenv("RT_RN_DUMP_CS");
+    static const char *want; static int want_init;
+    if (!want_init) { want_init = 1; want = getenv("RT_RN_DUMP_CS"); }
     int hit = 0;      // (several parts, separated by commas)
     if (dump_state == 2 && want) { char w[256]; snprintf(w, sizeof w, "%s", want); char *save = NULL; for (char *q = strtok_r(w, ",", &save); q; q = strtok_r(NULL, ",", &save)) if (strstr(sh->entry, q)) hit = 1; }
     if (!hit && dump_state == 2 && want && strstr(want, "Skin"))      // and the passes that recompute the skin cache's tangents (both "MainCS")
@@ -1846,7 +1870,7 @@ static void mfx_note(RnShader *sh) {
 }
 // 0: dispatch as usual; 1: the dispatch is not wanted
 static int mfx_dispatch(RnRes *cs, RnShader *sh) {
-    int role = mfx_role(cs->name);
+    int role = (cs->cs_flags & 0x80) ? cs->mfx_role : mfx_role(cs->name);
     if (!mfx_on) return 0;
     if (role == 'p') {
         id<MTLTexture> d = nil, m = nil;
@@ -1857,7 +1881,7 @@ static int mfx_dispatch(RnRes *cs, RnShader *sh) {
     }
     if (role == 's') return 1;
     if (role == 'a') return mfx_upscale(sh);
-    if (strcmp(sh->entry, "CS") != 0) return 0;
+    if ((cs->cs_flags & 0x80) ? !(cs->cs_flags & 1) : strcmp(sh->entry, "CS") != 0) return 0;
     // Dynamic FSR 3.1 prepare/dilate detection: writes R32Float depth + RG16Float motion of matching size with cbFSR3Upscaler
     id<MTLTexture> pd = nil, pm = nil;
     for (int i = 0; i < dump_ncs; i++) if (dump_cs[i].write) {
@@ -1937,7 +1961,8 @@ static void ctx_DispatchComputeShader(CPU *c) {
     }
     log_dispatch(cs, sh, x, y, z);
     dump_compute(sh);
-    if (mfx_watch && !mfx_on && getenv("RT_RN_FSR_LOG")) {      // each compute shader once, with what it writes: to find FSR's passes
+    static int fsr_log = -1; if (fsr_log < 0) fsr_log = getenv("RT_RN_FSR_LOG") != NULL;
+    if (mfx_watch && !mfx_on && fsr_log) {      // each compute shader once, with what it writes: to find FSR's passes
         static char seen[240][13]; static int nseen; int k = 0; while (k < nseen && strncmp(seen[k], cs->name, 12)) k++;
         if (k == nseen && nseen < 240) { snprintf(seen[nseen++], 13, "%.12s", cs->name); char line[600]; int n = snprintf(line, sizeof line, "FSR 3 watch: cs %.12s %s [%s] %ux%ux%u:", cs->name, sh->entry, ev_depth ? ev[ev_depth < 16 ? ev_depth - 1 : 15] : "-", x, y, z);
             for (int i = 0; i < dump_ncs && n < 540; i++) n += snprintf(line + n, sizeof line - n, " %s%u=%lux%lu/%lu", dump_cs[i].write ? "u" : "t", dump_cs[i].slot, (unsigned long)dump_cs[i].t.width, (unsigned long)dump_cs[i].t.height, (unsigned long)dump_cs[i].t.pixelFormat);
@@ -2145,20 +2170,20 @@ static void ctx_EndFrame(CPU *c) {
 
 void rn_draw_build(void) {
     rn_ctx_set(84, ctx_BeginRenderPass); rn_ctx_set(85, ctx_EndRenderPass);
-    rn_ctx_set(63, ctx_SetViewport); rn_ctx_set(65, ctx_SetScissorRect); rn_ctx_set(62, ctx_SetStreamSource);
-    rn_ctx_set(66, ctx_SetGraphicsPipelineState); rn_ctx_set(73, ctx_SetStencilRef);
-    rn_ctx_set(67, ctx_SetShaderTexture); rn_ctx_set(15, ctx_SetShaderTexture);
-    rn_ctx_set(68, ctx_SetShaderSampler); rn_ctx_set(16, ctx_SetShaderSampler);
-    rn_ctx_set(71, ctx_SetShaderUniformBuffer); rn_ctx_set(20, ctx_SetShaderUniformBuffer);
-    rn_ctx_set(72, ctx_SetShaderParameter); rn_ctx_set(21, ctx_SetShaderParameter);
+    rn_ctx_set_fast(63, ctx_SetViewport); rn_ctx_set_fast(65, ctx_SetScissorRect); rn_ctx_set_fast(62, ctx_SetStreamSource);
+    rn_ctx_set_fast(66, ctx_SetGraphicsPipelineState); rn_ctx_set_fast(73, ctx_SetStencilRef);
+    rn_ctx_set_fast(67, ctx_SetShaderTexture); rn_ctx_set_fast(15, ctx_SetShaderTexture);
+    rn_ctx_set_fast(68, ctx_SetShaderSampler); rn_ctx_set_fast(16, ctx_SetShaderSampler);
+    rn_ctx_set_fast(71, ctx_SetShaderUniformBuffer); rn_ctx_set_fast(20, ctx_SetShaderUniformBuffer);
+    rn_ctx_set_fast(72, ctx_SetShaderParameter); rn_ctx_set_fast(21, ctx_SetShaderParameter);
     rn_ctx_set(75, ctx_DrawPrimitive); rn_ctx_set(78, ctx_DrawIndexedPrimitive);
-    rn_ctx_set(70, ctx_SetShaderTexture); rn_ctx_set(19, ctx_SetShaderTexture);      // shader resource views
-    rn_ctx_set(69, ctx_SetUAVParameter); rn_ctx_set(17, ctx_SetUAVParameter); rn_ctx_set(18, ctx_SetUAVParameter);
-    rn_ctx_set(22, ctx_SetStaticUniformBuffers);
+    rn_ctx_set_fast(70, ctx_SetShaderTexture); rn_ctx_set_fast(19, ctx_SetShaderTexture);      // shader resource views
+    rn_ctx_set_fast(69, ctx_SetUAVParameter); rn_ctx_set_fast(17, ctx_SetUAVParameter); rn_ctx_set_fast(18, ctx_SetUAVParameter);
+    rn_ctx_set_fast(22, ctx_SetStaticUniformBuffers);
     rn_ctx_set(76, ctx_DrawPrimitiveIndirect); rn_ctx_set(77, ctx_DrawIndexedIndirect); rn_ctx_set(79, ctx_DrawIndexedPrimitiveIndirect);
-    rn_ctx_set(3, ctx_SetComputePipelineState); rn_ctx_set(4, ctx_DispatchComputeShader); rn_ctx_set(5, ctx_DispatchIndirectComputeShader);
+    rn_ctx_set_fast(3, ctx_SetComputePipelineState); rn_ctx_set(4, ctx_DispatchComputeShader); rn_ctx_set(5, ctx_DispatchIndirectComputeShader);
     rn_ctx_set(9, ctx_ClearUAVFloat); rn_ctx_set(10, ctx_ClearUAVUint);
     rn_ctx_set(87, ctx_CopyTexture); rn_ctx_set(88, ctx_CopyBufferRegion);
-    rn_ctx_set(24, ctx_PushEvent); rn_ctx_set(25, ctx_PopEvent);
+    rn_ctx_set_fast(24, ctx_PushEvent); rn_ctx_set_fast(25, ctx_PopEvent);
     rn_ctx_set(55, ctx_EndFrame);
 }

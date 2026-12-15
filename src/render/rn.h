@@ -15,7 +15,7 @@ enum { CTX_SLOT_COUNT_MAX = 128 };
 #define RN_LOG(...) rt_log("[rn] " __VA_ARGS__)
 #define RN_GBUFFER_ID_SCALE 0.999   // the blend colour's alpha: see the G-buffer's shading model id in rn_pipeline.m
 
-// ---- addresses in SHProto-Win64-Shipping.exe (Steam build 17080069) ----
+// ---- addresses in SHProto-Win64-Shipping.exe (GOG 1.0.10 build 79785) ----
 #define GA_D3D12_MODULE_VTABLE 0x1469151f0ull   // FD3D12DynamicRHIModule: [8] IsSupported(level), [9] IsSupported(), [10] CreateRHI
 #define GA_D3D12_RHI_VTABLE    0x146911ea8ull   // FD3D12DynamicRHI (252 slots: FDynamicRHI's 218, then its own)
 #define GA_D3D11_RHI_VTABLE    0x146903660ull   // FD3D11DynamicRHI
@@ -58,6 +58,7 @@ typedef struct RnCtx {
 extern RnCtx rn_ctx;
 void rn_ctx_build(void);
 void rn_ctx_set(int slot, gfn fn);
+void rn_ctx_set_fast(int slot, gfn fn);
 void rn_viewport_build(void);   // rn_viewport.m: the window's Metal layer and presents
 
 // ---- engine resources and their Metal objects (rn_res.c) ----
@@ -83,6 +84,7 @@ typedef struct RnRes {
     uint32_t width, height, depth, format, dim;   // texture: mip 0, EPixelFormat, ETextureDimension
     struct { void *data; uint32_t level, slice; int read_only; } locks[RN_TEX_LOCKS];
     uint64_t copy_seq;       // texture: the command buffer of the last copy out of it (a later upload has to follow it)
+    uint8_t mfx_role, cs_flags;   // shader: cached MetalFX role and entry-point flags (bit 0: "CS", bit 1: "OctahedralSolidAngleCS")
 } RnRes;
 RnRes *rn_res_attach(uint64_t guest, int kind, void *obj);
 RnRes *rn_res_find(uint64_t guest);

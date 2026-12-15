@@ -379,7 +379,7 @@ static void hitch_note(CPU *c) {
     double nat = (double)(rn_native_ticks - nt0) * tbi.numer / tbi.denom / 1e6; nt0 = rn_native_ticks;
     uint64_t rt_now = rn_rhi_ticks;
     double rhi_nat = (double)(rt_now - rt0) * tbi.numer / tbi.denom / 1e6; rt0 = rt_now;
-    static int started; if (!started && getenv("RT_RN_HITCH_PROFILE")) { started = 1; pthread_t t; pthread_create(&t, NULL, hitch_sampler, NULL); pthread_detach(t); }
+    static int started; if (!started) { started = getenv("RT_RN_HITCH_PROFILE") ? 1 : -1; if (started > 0) { pthread_t t; pthread_create(&t, NULL, hitch_sampler, NULL); pthread_detach(t); } }
     hitch_cpu = c;
     static double last, ms0; static uint64_t sh0, gp0, cp0, tx0, st0, n; double ms = rn_pipeline_seconds() * 1e3;
     double now = CACurrentMediaTime(), dt = last ? now - last : 0; last = now;
@@ -391,7 +391,8 @@ static void hitch_note(CPU *c) {
 }
 static void ctx_EndDrawingViewport(CPU *c) {
     hitch_note(c);
-    if (getenv("RT_RN_HDR_PROBE")) { CPU saved = *c; hdr_probe(c); *c = saved; }
+    static int hdr_probe_on = -1; if (hdr_probe_on < 0) hdr_probe_on = getenv("RT_RN_HDR_PROBE") != NULL;
+    if (hdr_probe_on) { CPU saved = *c; hdr_probe(c); *c = saved; }
     pthread_mutex_lock(&mu);
     Viewport *v = find(A1);
     void *layer = v ? v->layer : NULL;
@@ -423,10 +424,11 @@ static void ctx_EndDrawingViewport(CPU *c) {
                        && src.width == (NSUInteger)ml.drawableSize.width && src.height == (NSUInteger)ml.drawableSize.height;
         id<CAMetalDrawable> d = nil;
         // RT_RN_SHOT_EVERY=seconds: by time instead (prefix_<seconds since the first present>.tga)
-        static double every = -1, first, last; static uint64_t shot_name;
+        static double every = -1, first, last; static uint64_t shot_name; static int shot_on = -1;
+        if (shot_on < 0) shot_on = getenv("RT_RN_SHOT") != NULL;
         if (every < 0) { const char *e = getenv("RT_RN_SHOT_EVERY"); every = e ? atof(e) : 0; first = last = CACurrentMediaTime(); }
         static double from = -1; if (from < 0) { const char *e = getenv("RT_RN_SHOT_FROM"); from = e ? atof(e) : 0; }    // RT_RN_SHOT_FROM=seconds: none before
-        int want_shot = src && getenv("RT_RN_SHOT") && (every > 0 ? CACurrentMediaTime() - last >= every && CACurrentMediaTime() - first >= from : n == 300 || n == 900 || n == 1800);
+        int want_shot = src && shot_on && (every > 0 ? CACurrentMediaTime() - last >= every && CACurrentMediaTime() - first >= from : n == 300 || n == 900 || n == 1800);
         if (want_shot && every > 0) { last = CACurrentMediaTime(); shot_name = every < 1 ? (uint64_t)((last - first) * 1000) : (uint64_t)(last - first); }   // (milliseconds when more often than a second)
         if (can_present) {
             rn_cmd_commit(nil, 0);      // ends the frame's last pass; the copy goes in a buffer of its own

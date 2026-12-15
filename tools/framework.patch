@@ -99,10 +99,20 @@ index 5913852..9c54623 100644
  
  // ---------------- cursor ----------------
 diff --git a/runtime/cpu.h b/runtime/cpu.h
-index a0c04e6..6dfe9c9 100644
+index a0c04e6..5c73869 100644
 --- a/runtime/cpu.h
 +++ b/runtime/cpu.h
-@@ -50,6 +50,24 @@ typedef union { uint64_t q[1]; int64_t l[1]; uint32_t u[2]; int32_t i[2]; uint16
+@@ -4,6 +4,9 @@
+ #include <stdint.h>
+ #include <string.h>
+ #include <math.h>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ 
+ // Clang vector types: packed SSE ops are emitted as whole-vector expressions on these members, so a
+ // cached XMM register stays in one NEON register (per-lane loops over the arrays made LLVM split it into two
+@@ -50,6 +53,24 @@ typedef union { uint64_t q[1]; int64_t l[1]; uint32_t u[2]; int32_t i[2]; uint16
  typedef void (*gfn)(CPU *);
  #define C (*c)
  
@@ -127,7 +137,7 @@ index a0c04e6..6dfe9c9 100644
  // ---- memory (unaligned-safe) ----
  // x86 is TSO: a thread's stores become visible in program order, and loads are not reordered with
  // other loads. ARM is weaker, so lock-free guest code (job queues publishing data, then a flag) breaks
-@@ -89,6 +107,14 @@ static inline __attribute__((always_inline)) uint8_t  rd8(uint64_t a)  { return
+@@ -89,6 +110,14 @@ static inline __attribute__((always_inline)) uint8_t  rd8(uint64_t a)  { return
  static inline __attribute__((always_inline)) uint16_t rd16(uint64_t a) { return rd_16(a); }
  static inline __attribute__((always_inline)) uint32_t rd32(uint64_t a) { return rd_32(a); }
  static inline __attribute__((always_inline)) uint64_t rd64(uint64_t a) { return rd_64(a); }
@@ -142,7 +152,7 @@ index a0c04e6..6dfe9c9 100644
  #define RT_FLD(T, n) static inline __attribute__((always_inline)) T rdo_##n(uint64_t a) { \
      if (__builtin_expect(!(a & (sizeof(T) - 1)), 1)) return __atomic_load_n((T *)(uintptr_t)a, RT_FP_LD_ORDER); \
      T v; memcpy(&v, (void *)(uintptr_t)a, sizeof v); __atomic_thread_fence(RT_FP_LD_ORDER); return v; }
-@@ -105,16 +131,17 @@ static inline __attribute__((always_inline)) XMM      rdx(uint64_t a)  {
+@@ -105,16 +134,17 @@ static inline __attribute__((always_inline)) XMM      rdx(uint64_t a)  {
      if (__builtin_expect(!(a & 7), 1)) { v.q[0] = __atomic_load_n((uint64_t *)(uintptr_t)a, RT_FP_LD_ORDER); v.q[1] = __atomic_load_n((uint64_t *)(uintptr_t)(a + 8), RT_FP_LD_ORDER); return v; }
      memcpy(&v, (void *)(uintptr_t)a, 16); __atomic_thread_fence(RT_FP_LD_ORDER); return v;
  }
@@ -164,6 +174,366 @@ index a0c04e6..6dfe9c9 100644
  #else
  static inline __attribute__((always_inline)) uint8_t  rd8(uint64_t a)  { return *(volatile uint8_t *)(uintptr_t)a; }
  static inline __attribute__((always_inline)) uint16_t rd16(uint64_t a) { uint16_t v; memcpy(&v, (void *)(uintptr_t)a, 2); return v; }
+@@ -177,9 +207,358 @@ void wr80(uint64_t a, double v);
+ // ---- helpers used by generated code ----
+ static inline __attribute__((always_inline)) int parity8(uint64_t v) { return !__builtin_parity((unsigned)(v & 0xFF)); }   // PF
+ static inline __attribute__((always_inline)) int32_t cvt_i32(double v) { return (v != v || v >= 2147483648.0 || v < -2147483648.0) ? INT32_MIN : (int32_t)v; }
++static inline __attribute__((always_inline)) int32_t cvt_i32f(float v) { return (v != v || v >= 2147483648.0f || v < -2147483648.0f) ? INT32_MIN : (int32_t)v; }
+ static inline __attribute__((always_inline)) int64_t cvt_i64(double v) { return (v != v || v >= 9223372036854775808.0 || v < -9223372036854775808.0) ? INT64_MIN : (int64_t)v; }
+ double fpu_round(CPU *c, double v);
+-double sse_round(CPU *c, double v);           // MXCSR rounding (cvtss2si etc.)
++double sse_round(CPU *c, double v);           // MXCSR rounding (legacy symbol for tests)
++
++static inline __attribute__((always_inline)) float rt_rndn_f32(float v) {
++#if defined(__aarch64__)
++    return vget_lane_f32(vrndn_f32(vdup_n_f32(v)), 0);
++#else
++    return nearbyintf(v);
++#endif
++}
++static inline __attribute__((always_inline)) double rt_rndn_f64(double v) {
++#if defined(__aarch64__)
++    return vget_lane_f64(vrndn_f64(vdup_n_f64(v)), 0);
++#else
++    return nearbyint(v);
++#endif
++}
++static inline __attribute__((always_inline)) float rt_sse_roundf(CPU *c, float v) {
++    uint32_t rm = c->mxcsr & 0x6000u;
++    if (__builtin_expect(rm == 0, 1)) return rt_rndn_f32(v);
++    if (rm == 0x2000u) return floorf(v);
++    if (rm == 0x4000u) return ceilf(v);
++    return truncf(v);
++}
++static inline __attribute__((always_inline)) double rt_sse_round(CPU *c, double v) {
++    uint32_t rm = c->mxcsr & 0x6000u;
++    if (__builtin_expect(rm == 0, 1)) return rt_rndn_f64(v);
++    if (rm == 0x2000u) return floor(v);
++    if (rm == 0x4000u) return ceil(v);
++    return trunc(v);
++}
++
++// ---- NEON SIMD helpers for packed SSE / SSSE3 / SSE4.1 ----
++static inline __attribute__((always_inline)) v4f rt_sqrtps(v4f b) {
++#if defined(__aarch64__)
++    return vsqrtq_f32(b);
++#else
++    return (v4f){sqrtf(b[0]), sqrtf(b[1]), sqrtf(b[2]), sqrtf(b[3])};
++#endif
++}
++static inline __attribute__((always_inline)) v2d rt_sqrtpd(v2d b) {
++#if defined(__aarch64__)
++    return vsqrtq_f64(b);
++#else
++    return (v2d){sqrt(b[0]), sqrt(b[1])};
++#endif
++}
++static inline __attribute__((always_inline)) v4f rt_roundps_mode(v4f v, int mode) {
++#if defined(__aarch64__)
++    switch (mode & 3) {
++    case 0: return vrndnq_f32(v);
++    case 1: return vrndmq_f32(v);
++    case 2: return vrndpq_f32(v);
++    default: return vrndq_f32(v);
++    }
++#else
++    switch (mode & 3) {
++    case 0: return (v4f){nearbyintf(v[0]), nearbyintf(v[1]), nearbyintf(v[2]), nearbyintf(v[3])};
++    case 1: return (v4f){floorf(v[0]), floorf(v[1]), floorf(v[2]), floorf(v[3])};
++    case 2: return (v4f){ceilf(v[0]), ceilf(v[1]), ceilf(v[2]), ceilf(v[3])};
++    default: return (v4f){truncf(v[0]), truncf(v[1]), truncf(v[2]), truncf(v[3])};
++    }
++#endif
++}
++static inline __attribute__((always_inline)) v2d rt_roundpd_mode(v2d v, int mode) {
++#if defined(__aarch64__)
++    switch (mode & 3) {
++    case 0: return vrndnq_f64(v);
++    case 1: return vrndmq_f64(v);
++    case 2: return vrndpq_f64(v);
++    default: return vrndq_f64(v);
++    }
++#else
++    switch (mode & 3) {
++    case 0: return (v2d){nearbyint(v[0]), nearbyint(v[1])};
++    case 1: return (v2d){floor(v[0]), floor(v[1])};
++    case 2: return (v2d){ceil(v[0]), ceil(v[1])};
++    default: return (v2d){trunc(v[0]), trunc(v[1])};
++    }
++#endif
++}
++static inline __attribute__((always_inline)) v4f rt_roundps_mxcsr(uint32_t mxcsr, v4f v) {
++#if defined(__aarch64__)
++    uint32_t rm = mxcsr & 0x6000u;
++    if (__builtin_expect(rm == 0, 1)) return vrndnq_f32(v);
++    if (rm == 0x2000u) return vrndmq_f32(v);
++    if (rm == 0x4000u) return vrndpq_f32(v);
++    return vrndq_f32(v);
++#else
++    return rt_roundps_mode(v, (int)(mxcsr >> 13));
++#endif
++}
++static inline __attribute__((always_inline)) v2d rt_roundpd_mxcsr(uint32_t mxcsr, v2d v) {
++#if defined(__aarch64__)
++    uint32_t rm = mxcsr & 0x6000u;
++    if (__builtin_expect(rm == 0, 1)) return vrndnq_f64(v);
++    if (rm == 0x2000u) return vrndmq_f64(v);
++    if (rm == 0x4000u) return vrndpq_f64(v);
++    return vrndq_f64(v);
++#else
++    return rt_roundpd_mode(v, (int)(mxcsr >> 13));
++#endif
++}
++static inline __attribute__((always_inline)) XMM rt_cvtps2dq(uint32_t mxcsr, XMM s) {
++    v4f v = rt_roundps_mxcsr(mxcsr, s.vf);
++    v4i bad = (v != v) | (v >= 2147483648.0f) | (v < -2147483648.0f);
++    XMM r;
++    r.vi = VSEL(bad, V4I_MIN, __builtin_convertvector(VSEL(bad, (v4f){0}, v), v4i));
++    return r;
++}
++
++static inline __attribute__((always_inline)) v16c rt_pabsb(v16c b) {
++#if defined(__aarch64__)
++    return vabsq_s8(b);
++#else
++    v16c r; for (int k = 0; k < 16; k++) r[k] = b[k] < 0 ? (int8_t)-b[k] : b[k]; return r;
++#endif
++}
++static inline __attribute__((always_inline)) v8h rt_pabsw(v8h b) {
++#if defined(__aarch64__)
++    return vabsq_s16(b);
++#else
++    v8h r; for (int k = 0; k < 8; k++) r[k] = b[k] < 0 ? (int16_t)-b[k] : b[k]; return r;
++#endif
++}
++static inline __attribute__((always_inline)) v4i rt_pabsd(v4i b) {
++#if defined(__aarch64__)
++    return vabsq_s32(b);
++#else
++    v4i r; for (int k = 0; k < 4; k++) r[k] = b[k] < 0 ? -b[k] : b[k]; return r;
++#endif
++}
++static inline __attribute__((always_inline)) v16b rt_pavgb(v16b a, v16b b) {
++#if defined(__aarch64__)
++    return vrhaddq_u8(a, b);
++#else
++    v16b r; for (int k = 0; k < 16; k++) r[k] = (uint8_t)((a[k] + b[k] + 1) >> 1); return r;
++#endif
++}
++static inline __attribute__((always_inline)) v8w rt_pavgw(v8w a, v8w b) {
++#if defined(__aarch64__)
++    return vrhaddq_u16(a, b);
++#else
++    v8w r; for (int k = 0; k < 8; k++) r[k] = (uint16_t)((a[k] + b[k] + 1) >> 1); return r;
++#endif
++}
++static inline __attribute__((always_inline)) v16c rt_paddsb(v16c a, v16c b) {
++#if defined(__aarch64__)
++    return vqaddq_s8(a, b);
++#else
++    v16c r; for (int k = 0; k < 16; k++) { int t = a[k] + b[k]; r[k] = (int8_t)(t > 127 ? 127 : t < -128 ? -128 : t); } return r;
++#endif
++}
++static inline __attribute__((always_inline)) v16c rt_psubsb(v16c a, v16c b) {
++#if defined(__aarch64__)
++    return vqsubq_s8(a, b);
++#else
++    v16c r; for (int k = 0; k < 16; k++) { int t = a[k] - b[k]; r[k] = (int8_t)(t > 127 ? 127 : t < -128 ? -128 : t); } return r;
++#endif
++}
++static inline __attribute__((always_inline)) v8h rt_paddsw(v8h a, v8h b) {
++#if defined(__aarch64__)
++    return vqaddq_s16(a, b);
++#else
++    v8h r; for (int k = 0; k < 8; k++) { int t = a[k] + b[k]; r[k] = (int16_t)(t > 32767 ? 32767 : t < -32768 ? -32768 : t); } return r;
++#endif
++}
++static inline __attribute__((always_inline)) v8h rt_psubsw(v8h a, v8h b) {
++#if defined(__aarch64__)
++    return vqsubq_s16(a, b);
++#else
++    v8h r; for (int k = 0; k < 8; k++) { int t = a[k] - b[k]; r[k] = (int16_t)(t > 32767 ? 32767 : t < -32768 ? -32768 : t); } return r;
++#endif
++}
++static inline __attribute__((always_inline)) v16b rt_paddusb(v16b a, v16b b) {
++#if defined(__aarch64__)
++    return vqaddq_u8(a, b);
++#else
++    v16b r; for (int k = 0; k < 16; k++) { unsigned t = (unsigned)a[k] + b[k]; r[k] = (uint8_t)(t > 255 ? 255 : t); } return r;
++#endif
++}
++static inline __attribute__((always_inline)) v16b rt_psubusb(v16b a, v16b b) {
++#if defined(__aarch64__)
++    return vqsubq_u8(a, b);
++#else
++    v16b r; for (int k = 0; k < 16; k++) r[k] = (uint8_t)(a[k] > b[k] ? a[k] - b[k] : 0); return r;
++#endif
++}
++static inline __attribute__((always_inline)) v8w rt_paddusw(v8w a, v8w b) {
++#if defined(__aarch64__)
++    return vqaddq_u16(a, b);
++#else
++    v8w r; for (int k = 0; k < 8; k++) { unsigned t = (unsigned)a[k] + b[k]; r[k] = (uint16_t)(t > 65535 ? 65535 : t); } return r;
++#endif
++}
++static inline __attribute__((always_inline)) v8w rt_psubusw(v8w a, v8w b) {
++#if defined(__aarch64__)
++    return vqsubq_u16(a, b);
++#else
++    v8w r; for (int k = 0; k < 8; k++) r[k] = (uint16_t)(a[k] > b[k] ? a[k] - b[k] : 0); return r;
++#endif
++}
++
++static inline __attribute__((always_inline)) XMM rt_packsswb(XMM d, XMM s) {
++    XMM r;
++#if defined(__aarch64__)
++    r.vc = vcombine_s8(vqmovn_s16(d.vh), vqmovn_s16(s.vh));
++#else
++    for (int k = 0; k < 8; k++) { int a = d.h[k], b = s.h[k]; r.c[k] = (int8_t)(a > 127 ? 127 : a < -128 ? -128 : a); r.c[k + 8] = (int8_t)(b > 127 ? 127 : b < -128 ? -128 : b); }
++#endif
++    return r;
++}
++static inline __attribute__((always_inline)) XMM rt_packuswb(XMM d, XMM s) {
++    XMM r;
++#if defined(__aarch64__)
++    r.vb = vcombine_u8(vqmovun_s16(d.vh), vqmovun_s16(s.vh));
++#else
++    for (int k = 0; k < 8; k++) { int a = d.h[k], b = s.h[k]; r.b[k] = (uint8_t)(a > 255 ? 255 : a < 0 ? 0 : a); r.b[k + 8] = (uint8_t)(b > 255 ? 255 : b < 0 ? 0 : b); }
++#endif
++    return r;
++}
++static inline __attribute__((always_inline)) XMM rt_packssdw(XMM d, XMM s) {
++    XMM r;
++#if defined(__aarch64__)
++    r.vh = vcombine_s16(vqmovn_s32(d.vi), vqmovn_s32(s.vi));
++#else
++    for (int k = 0; k < 4; k++) { int32_t a = d.i[k], b = s.i[k]; r.h[k] = (int16_t)(a > 32767 ? 32767 : a < -32768 ? -32768 : a); r.h[k + 4] = (int16_t)(b > 32767 ? 32767 : b < -32768 ? -32768 : b); }
++#endif
++    return r;
++}
++static inline __attribute__((always_inline)) XMM rt_packusdw(XMM d, XMM s) {
++    XMM r;
++#if defined(__aarch64__)
++    r.vw = vcombine_u16(vqmovun_s32(d.vi), vqmovun_s32(s.vi));
++#else
++    for (int k = 0; k < 4; k++) { int32_t a = d.i[k], b = s.i[k]; r.w[k] = (uint16_t)(a > 65535 ? 65535 : a < 0 ? 0 : a); r.w[k + 4] = (uint16_t)(b > 65535 ? 65535 : b < 0 ? 0 : b); }
++#endif
++    return r;
++}
++
++static inline __attribute__((always_inline)) XMM rt_pshufb(XMM d, XMM s) {
++    XMM r;
++#if defined(__aarch64__)
++    r.vb = vqtbl1q_u8(d.vb, vandq_u8(s.vb, vdupq_n_u8(0x8fu)));
++#else
++    for (int k = 0; k < 16; k++) r.b[k] = (s.b[k] & 0x80) ? 0 : d.b[s.b[k] & 15];
++#endif
++    return r;
++}
++static inline __attribute__((always_inline)) uint32_t rt_pmovmskb(XMM x) {
++#if defined(__aarch64__)
++    uint8x16_t m = vandq_u8(vcltq_s8(x.vc, vdupq_n_s8(0)), (v16b){1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128});
++    return (uint32_t)vaddv_u8(vget_low_u8(m)) | ((uint32_t)vaddv_u8(vget_high_u8(m)) << 8);
++#else
++    uint32_t r = 0; for (int k = 0; k < 16; k++) r |= (uint32_t)(x.b[k] >> 7) << k; return r;
++#endif
++}
++static inline __attribute__((always_inline)) uint32_t rt_movmskps(XMM x) {
++#if defined(__aarch64__)
++    uint32x4_t m = vandq_u32(vcltq_s32(x.vi, vdupq_n_s32(0)), (v4u){1, 2, 4, 8});
++    return vaddvq_u32(m);
++#else
++    return (x.u[0] >> 31) | ((x.u[1] >> 31) << 1) | ((x.u[2] >> 31) << 2) | ((x.u[3] >> 31) << 3);
++#endif
++}
++
++static inline __attribute__((always_inline)) XMM rt_pmovsxbw(XMM s) { XMM r;
++#if defined(__aarch64__)
++    r.vh = vmovl_s8(vget_low_s8(s.vc));
++#else
++    for (int k = 0; k < 8; k++) r.h[k] = s.c[k];
++#endif
++    return r; }
++static inline __attribute__((always_inline)) XMM rt_pmovzxbw(XMM s) { XMM r;
++#if defined(__aarch64__)
++    r.vw = vmovl_u8(vget_low_u8(s.vb));
++#else
++    for (int k = 0; k < 8; k++) r.w[k] = s.b[k];
++#endif
++    return r; }
++static inline __attribute__((always_inline)) XMM rt_pmovsxwd(XMM s) { XMM r;
++#if defined(__aarch64__)
++    r.vi = vmovl_s16(vget_low_s16(s.vh));
++#else
++    for (int k = 0; k < 4; k++) r.i[k] = s.h[k];
++#endif
++    return r; }
++static inline __attribute__((always_inline)) XMM rt_pmovzxwd(XMM s) { XMM r;
++#if defined(__aarch64__)
++    r.vu = vmovl_u16(vget_low_u16(s.vw));
++#else
++    for (int k = 0; k < 4; k++) r.u[k] = s.w[k];
++#endif
++    return r; }
++static inline __attribute__((always_inline)) XMM rt_pmovsxdq(XMM s) { XMM r;
++#if defined(__aarch64__)
++    r.vl = vmovl_s32(vget_low_s32(s.vi));
++#else
++    for (int k = 0; k < 2; k++) r.l[k] = s.i[k];
++#endif
++    return r; }
++static inline __attribute__((always_inline)) XMM rt_pmovzxdq(XMM s) { XMM r;
++#if defined(__aarch64__)
++    r.vq = vmovl_u32(vget_low_u32(s.vu));
++#else
++    for (int k = 0; k < 2; k++) r.q[k] = s.u[k];
++#endif
++    return r; }
++static inline __attribute__((always_inline)) XMM rt_pmovsxbd(XMM s) { XMM r;
++#if defined(__aarch64__)
++    r.vi = vmovl_s16(vget_low_s16(vmovl_s8(vget_low_s8(s.vc))));
++#else
++    for (int k = 0; k < 4; k++) r.i[k] = s.c[k];
++#endif
++    return r; }
++static inline __attribute__((always_inline)) XMM rt_pmovzxbd(XMM s) { XMM r;
++#if defined(__aarch64__)
++    r.vu = vmovl_u16(vget_low_u16(vmovl_u8(vget_low_u8(s.vb))));
++#else
++    for (int k = 0; k < 4; k++) r.u[k] = s.b[k];
++#endif
++    return r; }
++static inline __attribute__((always_inline)) XMM rt_pmovsxwq(XMM s) { XMM r;
++#if defined(__aarch64__)
++    r.vl = vmovl_s32(vget_low_s32(vmovl_s16(vget_low_s16(s.vh))));
++#else
++    for (int k = 0; k < 2; k++) r.l[k] = s.h[k];
++#endif
++    return r; }
++static inline __attribute__((always_inline)) XMM rt_pmovzxwq(XMM s) { XMM r;
++#if defined(__aarch64__)
++    r.vq = vmovl_u32(vget_low_u32(vmovl_u16(vget_low_u16(s.vw))));
++#else
++    for (int k = 0; k < 2; k++) r.q[k] = s.w[k];
++#endif
++    return r; }
++static inline __attribute__((always_inline)) XMM rt_pmovsxbq(XMM s) { XMM r;
++#if defined(__aarch64__)
++    r.vl = vmovl_s32(vget_low_s32(vmovl_s16(vget_low_s16(vmovl_s8(vget_low_s8(s.vc))))));
++#else
++    for (int k = 0; k < 2; k++) r.l[k] = s.c[k];
++#endif
++    return r; }
++static inline __attribute__((always_inline)) XMM rt_pmovzxbq(XMM s) { XMM r;
++#if defined(__aarch64__)
++    r.vq = vmovl_u32(vget_low_u32(vmovl_u16(vget_low_u16(vmovl_u8(vget_low_u8(s.vb))))));
++#else
++    for (int k = 0; k < 2; k++) r.q[k] = s.b[k];
++#endif
++    return r; }
+ 
+ // indirect call/jump to a guest or host address: the common case (a 16-byte-aligned function in the exe's
+ // .text) is one table load inline at the call site; everything else goes to call_ind_slow in rt.c
 diff --git a/runtime/gamepad.m b/runtime/gamepad.m
 index 56a8851..2cabb02 100644
 --- a/runtime/gamepad.m
@@ -721,7 +1091,7 @@ index adc42f4..bea584e 100644
  void I_kernel32_dll_GetThreadTimes(CPU *c) {
      uint64_t kern = 0, user = 0;
 diff --git a/runtime/rt.c b/runtime/rt.c
-index 600f760..ba8cf9f 100644
+index 600f760..4c49681 100644
 --- a/runtime/rt.c
 +++ b/runtime/rt.c
 @@ -17,6 +17,7 @@
@@ -732,7 +1102,23 @@ index 600f760..ba8cf9f 100644
  
  int rt_strict;   // RT_STRICT=1: abort on unimplemented imports
  
-@@ -254,13 +255,36 @@ void rt_load_image(const char *path) {
+@@ -86,8 +87,14 @@ gfn rt_find_func(uint64_t a) {
+         if (rt_fast_tab && !(off & 15) && off / 16 < rt_fast_n) { gfn f = rt_fast_tab[off / 16]; if (f) return f; }
+         return find_in(gfuncs, ngfuncs, a);
+     }
++    static __thread const GModule *last_mod;
++    const GModule *lm = last_mod;
++    if (lm && a >= lm->base && a < lm->base + lm->size) return find_in(lm->funcs, lm->nfuncs, a);
+     for (int i = 0; i < nmodules; i++)
+-        if (module_loaded[i] && a >= modules[i]->base && a < modules[i]->base + modules[i]->size) return find_in(modules[i]->funcs, modules[i]->nfuncs, a);
++        if (module_loaded[i] && a >= modules[i]->base && a < modules[i]->base + modules[i]->size) {
++            last_mod = modules[i];
++            return find_in(modules[i]->funcs, modules[i]->nfuncs, a);
++        }
+     return NULL;
+ }
+ 
+@@ -254,13 +261,36 @@ void rt_load_image(const char *path) {
      }
      FILE *f = fopen(path, "rb");
      if (!f) { perror(path); exit(1); }
@@ -776,6 +1162,84 @@ index 600f760..ba8cf9f 100644
      }
      fclose(f);
      // imports: every IAT slot points at the native implementation (or its "unimplemented" stub)
+@@ -338,7 +368,7 @@ char *rt_module_file(const GModule *m, const char *win) {
+     }
+     return win ? rt_host_path(win) : NULL;
+ }
+-void rt_module_call(CPU *c, const GModule *m, uint64_t addr) {
++void rt_module_ensure(CPU *c, const GModule *m, int *ready) {
+     if (!rt_module_loaded(m)) {
+         pthread_mutex_lock(&mod_mu);
+         if (!rt_module_loaded(m)) {
+@@ -354,6 +384,10 @@ void rt_module_call(CPU *c, const GModule *m, uint64_t addr) {
+         }
+         pthread_mutex_unlock(&mod_mu);
+     }
++    if (ready) __atomic_store_n(ready, 1, __ATOMIC_RELEASE);
++}
++void rt_module_call(CPU *c, const GModule *m, uint64_t addr) {
++    rt_module_ensure(c, m, NULL);
+     gfn f = rt_find_func(addr);
+     if (!f) { rt_log("[rt] %s: export 0x%llx not translated\n", m->name, (unsigned long long)addr); abort(); }
+     f(c);
+diff --git a/runtime/tables.h b/runtime/tables.h
+index 3cc7e19..6a73257 100644
+--- a/runtime/tables.h
++++ b/runtime/tables.h
+@@ -21,4 +21,5 @@ typedef struct {
+     const uint64_t *relocs; int nrelocs; int64_t delta;   // translated at a base other than the preferred one
+ } GModule;
+ void rt_register_module(const GModule *m);
++void rt_module_ensure(CPU *c, const GModule *m, int *ready);
+ void rt_module_call(CPU *c, const GModule *m, uint64_t addr);   // forwarder for an export imported by another module
+diff --git a/runtime/teb.c b/runtime/teb.c
+index 5ce0d56..c64dc73 100644
+--- a/runtime/teb.c
++++ b/runtime/teb.c
+@@ -24,10 +24,10 @@ static void tls_add_thread(uint64_t *arr);
+ 
+ CPU *rt_cur(void) { return cur; }
+ void rt_set_cur(CPU *c) { cur = c; }
+-uint32_t rt_thread_id(void) { return cur ? rd32(cur->gsbase + TEB_TID) : 0; }
++uint32_t rt_thread_id(void) { return cur ? rds32(cur->gsbase + TEB_TID) : 0; }
+ 
+-void set_last_error(uint32_t e) { if (cur) wr32(cur->gsbase + TEB_LASTERROR, e); }
+-uint32_t get_last_error(void) { return cur ? rd32(cur->gsbase + TEB_LASTERROR) : 0; }
++void set_last_error(uint32_t e) { if (cur) wrs32(cur->gsbase + TEB_LASTERROR, e); }
++uint32_t get_last_error(void) { return cur ? rds32(cur->gsbase + TEB_LASTERROR) : 0; }
+ 
+ uint64_t g_process_heap;   // set by the kernel32 layer
+ 
+@@ -122,21 +122,21 @@ void I_kernel32_dll_TlsFree(CPU *c) {
+ void I_kernel32_dll_TlsGetValue(CPU *c) {
+     uint32_t i = (uint32_t)A0;
+     set_last_error(0);
+-    if (i < 64) { RET(rd64(c->gsbase + TEB_TLSSLOTS + 8 * i)); return; }
+-    uint64_t more = rd64(c->gsbase + TEB_TLSEXPANSION);
+-    RET(more && i < 64 + TLS_EXPANSION ? rd64(more + 8 * (i - 64)) : 0);
++    if (i < 64) { RET(rds64(c->gsbase + TEB_TLSSLOTS + 8 * i)); return; }
++    uint64_t more = rds64(c->gsbase + TEB_TLSEXPANSION);
++    RET(more && i < 64 + TLS_EXPANSION ? rds64(more + 8 * (i - 64)) : 0);
+ }
+ void I_kernel32_dll_TlsSetValue(CPU *c) {
+     uint32_t i = (uint32_t)A0;
+-    if (i < 64) { wr64(c->gsbase + TEB_TLSSLOTS + 8 * i, A1); RET(1); return; }
++    if (i < 64) { wrs64(c->gsbase + TEB_TLSSLOTS + 8 * i, A1); RET(1); return; }
+     if (i >= 64 + TLS_EXPANSION) { RET(0); return; }
+-    uint64_t more = rd64(c->gsbase + TEB_TLSEXPANSION);
+-    if (!more) { more = (uint64_t)(uintptr_t)calloc(TLS_EXPANSION, 8); wr64(c->gsbase + TEB_TLSEXPANSION, more); }
+-    wr64(more + 8 * (i - 64), A1); RET(1);
++    uint64_t more = rds64(c->gsbase + TEB_TLSEXPANSION);
++    if (!more) { more = (uint64_t)(uintptr_t)calloc(TLS_EXPANSION, 8); wrs64(c->gsbase + TEB_TLSEXPANSION, more); }
++    wrs64(more + 8 * (i - 64), A1); RET(1);
+ }
+ void I_kernel32_dll_GetLastError(CPU *c) { RET(get_last_error()); }
+ void I_kernel32_dll_SetLastError(CPU *c) { set_last_error((uint32_t)A0); }
+-void I_kernel32_dll_GetCurrentThreadId(CPU *c) { RET(rd32(c->gsbase + TEB_TID)); }
++void I_kernel32_dll_GetCurrentThreadId(CPU *c) { RET(rds32(c->gsbase + TEB_TID)); }
+ void I_kernel32_dll_GetCurrentProcessId(CPU *c) { RET(0x1000); }
+ void I_kernel32_dll_GetCurrentProcess(CPU *c) { RET(~0ull); }
+ void I_kernel32_dll_GetCurrentThread(CPU *c) { RET(~1ull); }
 diff --git a/runtime/wasapi.c b/runtime/wasapi.c
 index b556fda..1c5a82b 100644
 --- a/runtime/wasapi.c
@@ -911,9 +1375,29 @@ index b556fda..1c5a82b 100644
  // CoCreateInstance hook: CLSID_MMDeviceEnumerator {BCDE0395-E52F-467C-8E3D-C4579291692E}
  uint32_t wasapi_cocreate(uint64_t clsid, uint64_t iid, uint64_t ppv) {
 diff --git a/tools/recomp64.py b/tools/recomp64.py
-index a54ad7b..b16abb5 100644
+index a54ad7b..1fbf03c 100644
 --- a/tools/recomp64.py
 +++ b/tools/recomp64.py
+@@ -47,7 +47,7 @@ CC = {
+ }
+ 
+ 
+-STACK_ACCESS = re.compile(r"\b(rd|wr)(8|16|32|64|f|d|x)\(\(uint64_t\)\(C\.rsp\b")
++STACK_ACCESS = re.compile(r"\b(rd|wr)(8|16|32|64|f|d|x)\(\(uint64_t\)\((C\.(?:rsp|gsbase))\b")
+ 
+ # ---------------- register caching ----------------
+ # Guest registers live in locals (R_rax, X_3, ...) inside each function, so clang keeps them in host
+@@ -457,8 +457,8 @@ class FuncGen:
+         if last is not None and not self.ends_block(last):
+             self.e(self.tail(last.address + last.size, last.address))
+         f.append("}")
+-        # rsp-relative accesses touch only this thread's stack: use the plain (unordered) accessors
+-        return cache_registers(const_loads(self.tr.pe, STACK_ACCESS.sub(r"\1s\2((uint64_t)(C.rsp", "\n".join(f))))
++        # rsp-relative stack and gsbase-relative TEB accesses are thread-private: use the plain (unordered) accessors
++        return cache_registers(const_loads(self.tr.pe, STACK_ACCESS.sub(r"\1s\2((uint64_t)(\3", "\n".join(f))))
+ 
+     def ends_block(self, i):
+         m = i.mnemonic
 @@ -475,7 +475,9 @@ class FuncGen:
          if m in ("repz ret", "rep ret", "repz ret ", "bnd ret"): m = "ret"
          if m == "movnti": m = "mov"   # non-temporal hint only
@@ -945,3 +1429,200 @@ index a54ad7b..b16abb5 100644
              return True
          if op == "movs": e("%s(C.rdi, %s(C.rsi)); C.rsi += %d; C.rdi += %d;" % (WR[n], RD[n], n, n)); return True
          if op == "stos": e("%s(C.rdi, (%s)C.rax); C.rdi += %d;" % (WR[n], T, n)); return True
+@@ -896,12 +898,12 @@ class FuncGen:
+             return True
+         if m in ("movmskps", "movmskpd"):
+             d, s = ops; X_ = self.xmm(s)
+-            if m == "movmskps": e(self.wr(d, "(%s.u[0] >> 31) | ((%s.u[1] >> 31) << 1) | ((%s.u[2] >> 31) << 2) | ((%s.u[3] >> 31) << 3)" % (X_, X_, X_, X_), 4))
++            if m == "movmskps": e(self.wr(d, "rt_movmskps(%s)" % X_, 4))
+             else: e(self.wr(d, "(%s.q[0] >> 63) | ((%s.q[1] >> 63) << 1)" % (X_, X_), 4))
+             return True
+         if m == "pmovmskb":
+             d, s = ops; X_ = self.xmm(s)
+-            e("{ uint32_t r = 0; for (int k = 0; k < 16; k++) r |= (uint32_t)(%s.b[k] >> 7) << k; %s }" % (X_, self.wr(d, "r", 4))); return True
++            e(self.wr(d, "rt_pmovmskb(%s)" % X_, 4)); return True
+         ar = {"add": "+", "sub": "-", "mul": "*", "div": "/"}
+         mm = re.match(r"(add|sub|mul|div|min|max|sqrt)(ss|sd)$", m)
+         if mm:
+@@ -934,7 +936,8 @@ class FuncGen:
+             a, b = ops
+             va = "%s.%s[0]" % (self.xmm(a), "f" if m.endswith("ss") else "d")
+             vb = src32(b) if m.endswith("ss") else src64(b)
+-            e("{ double a = %s, b = %s; if (a != a || b != b) { zf = cf = 1; pr = 0; } else { zf = a == b; cf = a < b; pr = 1; } of = 0; sf = 0; }" % (va, vb))
++            ty = "float" if m.endswith("ss") else "double"
++            e("{ %s a = %s, b = %s; if (a != a || b != b) { zf = cf = 1; pr = 0; } else { zf = a == b; cf = a < b; pr = 1; } of = 0; sf = 0; }" % (ty, va, vb))
+             return True
+         if m == "cvtss2sd": e("%s.d[0] = (double)%s;" % (self.xmm(ops[0]), src32(ops[1]))); return True
+         if m == "cvtsd2ss": e("%s.f[0] = (float)%s;" % (self.xmm(ops[0]), src64(ops[1]))); return True
+@@ -946,10 +949,15 @@ class FuncGen:
+         mm = re.match(r"cvt(t?)(ss|sd)2si$", m)
+         if mm:
+             tr, t = mm.groups(); d, s = ops
+-            v = src32(s) if t == "ss" else src64(s)
+-            if not tr: v = "sse_round(c, %s)" % v
+-            else: v = "(double)(%s)" % v
+-            e(self.wr(d, "(uint64_t)%s(%s)" % ("cvt_i64" if d.size == 8 else "(uint32_t)cvt_i32", v)))
++            if t == "ss":
++                v = src32(s)
++                if not tr: v = "rt_sse_roundf(c, %s)" % v
++                if d.size == 8: e(self.wr(d, "(uint64_t)cvt_i64((double)(%s))" % v))
++                else: e(self.wr(d, "(uint64_t)(uint32_t)cvt_i32f(%s)" % v))
++            else:
++                v = src64(s)
++                v = "rt_sse_round(c, %s)" % v if not tr else "(double)(%s)" % v
++                e(self.wr(d, "(uint64_t)%s(%s)" % ("cvt_i64" if d.size == 8 else "(uint32_t)cvt_i32", v)))
+             return True
+         mm = re.match(r"cmp(eq|lt|le|unord|neq|nlt|nle|ord)(ss|sd)$", m)
+         if mm:
+@@ -965,12 +973,18 @@ class FuncGen:
+         if m in ("roundss", "roundsd", "roundps", "roundpd"):
+             d, s, im = ops
+             mode = im.imm & 3 if not (im.imm & 4) else None
+-            fn = {0: "nearbyint", 1: "floor", 2: "ceil", 3: "trunc"}
+-            r = fn[mode] if mode is not None else "nearbyint"
+-            if m == "roundss": e("%s.f[0] = (float)%s(%s);" % (self.xmm(d), r, src32(s)))
+-            elif m == "roundsd": e("%s.d[0] = %s(%s);" % (self.xmm(d), r, src64(s)))
+-            elif m == "roundps": e("{ XMM b = %s; for (int k = 0; k < 4; k++) b.f[k] = (float)%s(b.f[k]); %s = b; }" % (x128(s), r, self.xmm(d)))
+-            else: e("{ XMM b = %s; for (int k = 0; k < 2; k++) b.d[k] = %s(b.d[k]); %s = b; }" % (x128(s), r, self.xmm(d)))
++            if m == "roundss":
++                if mode is None: e("%s.f[0] = rt_sse_roundf(c, %s);" % (self.xmm(d), src32(s)))
++                else: e("%s.f[0] = %s(%s);" % (self.xmm(d), ("rt_rndn_f32", "floorf", "ceilf", "truncf")[mode], src32(s)))
++            elif m == "roundsd":
++                if mode is None: e("%s.d[0] = rt_sse_round(c, %s);" % (self.xmm(d), src64(s)))
++                else: e("%s.d[0] = %s(%s);" % (self.xmm(d), ("rt_rndn_f64", "floor", "ceil", "trunc")[mode], src64(s)))
++            elif m == "roundps":
++                if mode is None: e("{ XMM b = %s; b.vf = rt_roundps_mxcsr(C.mxcsr, b.vf); %s = b; }" % (x128(s), self.xmm(d)))
++                else: e("{ XMM b = %s; b.vf = rt_roundps_mode(b.vf, %d); %s = b; }" % (x128(s), mode, self.xmm(d)))
++            else:
++                if mode is None: e("{ XMM b = %s; b.vd = rt_roundpd_mxcsr(C.mxcsr, b.vd); %s = b; }" % (x128(s), self.xmm(d)))
++                else: e("{ XMM b = %s; b.vd = rt_roundpd_mode(b.vd, %d); %s = b; }" % (x128(s), mode, self.xmm(d)))
+             return True
+         if m in ("stmxcsr", "vstmxcsr"): e(self.wr(ops[0], "C.mxcsr", 4)); return True
+         if m in ("ldmxcsr", "vldmxcsr"): e("C.mxcsr = %s;" % self.rd(ops[0], 4)); return True
+@@ -1017,6 +1031,15 @@ class FuncGen:
+         "pmaxsb": ("vc", "VSEL(a > b, a, b)"), "pminsb": ("vc", "VSEL(a < b, a, b)"), "pmaxuw": ("vw", "VSEL(a > b, a, b)"), "pminuw": ("vw", "VSEL(a < b, a, b)"),
+         "minps": ("vf", "VSEL(a < b, a, b)"), "maxps": ("vf", "VSEL(a > b, a, b)"),   # NaN or equal: the source, like SSE
+         "minpd": ("vd", "VSEL(a < b, a, b)"), "maxpd": ("vd", "VSEL(a > b, a, b)"),
++        "sqrtps": ("vf", "rt_sqrtps(b)"), "sqrtpd": ("vd", "rt_sqrtpd(b)"),
++        "rcpps": ("vf", "((v4f){1.0f, 1.0f, 1.0f, 1.0f} / b)"),
++        "rsqrtps": ("vf", "((v4f){1.0f, 1.0f, 1.0f, 1.0f} / rt_sqrtps(b))"),
++        "pabsb": ("vc", "rt_pabsb(b)"), "pabsw": ("vh", "rt_pabsw(b)"), "pabsd": ("vi", "rt_pabsd(b)"),
++        "pavgb": ("vb", "rt_pavgb(a, b)"), "pavgw": ("vw", "rt_pavgw(a, b)"),
++        "paddsb": ("vc", "rt_paddsb(a, b)"), "psubsb": ("vc", "rt_psubsb(a, b)"),
++        "paddsw": ("vh", "rt_paddsw(a, b)"), "psubsw": ("vh", "rt_psubsw(a, b)"),
++        "paddusb": ("vb", "rt_paddusb(a, b)"), "psubusb": ("vb", "rt_psubusb(a, b)"),
++        "paddusw": ("vw", "rt_paddusw(a, b)"), "psubusw": ("vw", "rt_psubusw(a, b)"),
+     }
+ 
+     # -- MMX (64-bit integer SIMD on mm0-7); lane ops reuse the SSE tables at half the lane count --
+@@ -1138,8 +1161,14 @@ class FuncGen:
+             e("{ XMM d_ = %s; uint64_t c_ = %s; for (int k = 0; k < %d; k++) d_.%s[k] = %s; %s = d_; }" % (D, cnt, n, fl, ex, D)); return True
+         if m in ("pslldq", "psrldq") and imm is not None:
+             sh = min(imm, 16)
+-            if m == "pslldq": e("{ XMM d_ = %s, r_ = {0}; for (int k = %d; k < 16; k++) r_.b[k] = d_.b[k - %d]; %s = r_; }" % (D, sh, sh, D))
+-            else: e("{ XMM d_ = %s, r_ = {0}; for (int k = 0; k + %d < 16; k++) r_.b[k] = d_.b[k + %d]; %s = r_; }" % (D, sh, sh, D))
++            if sh >= 16: e("%s = (XMM){0};" % D)
++            elif sh > 0:
++                if m == "pslldq":
++                    idx = ", ".join(str(16 - sh + k) for k in range(16))
++                    e("{ XMM d_ = %s; v16b z_ = {0}; d_.vb = __builtin_shufflevector(z_, d_.vb, %s); %s = d_; }" % (D, idx, D))
++                else:
++                    idx = ", ".join(str(sh + k) for k in range(16))
++                    e("{ XMM d_ = %s; v16b z_ = {0}; d_.vb = __builtin_shufflevector(d_.vb, z_, %s); %s = d_; }" % (D, idx, D))
+             return True
+         mu = re.match(r"p?unpck(l|h)(bw|wd|dq|qdq|ps|pd)$", m)
+         if mu and src:
+@@ -1149,15 +1178,7 @@ class FuncGen:
+             idx = ", ".join("%d, %d" % (base + k, n + base + k) for k in range(n // 2))
+             e("{ XMM s_ = %s, d_ = %s; d_.v%s = __builtin_shufflevector(d_.v%s, s_.v%s, %s); %s = d_; }" % (src, D, fl, fl, fl, idx, D)); return True
+         if m in ("packsswb", "packuswb", "packssdw", "packusdw") and src:
+-            if m in ("packssdw", "packusdw"):
+-                lo, hi = ("-32768", "32767") if m == "packssdw" else ("0", "65535")
+-                e("{ XMM s_ = %s, d_ = %s, r_; for (int k = 0; k < 4; k++) { int32_t a = d_.i[k], b = s_.i[k]; r_.w[k] = (uint16_t)(a > %s ? %s : a < %s ? %s : a); r_.w[k + 4] = (uint16_t)(b > %s ? %s : b < %s ? %s : b); } %s = r_; }"
+-                  % (src, D, hi, hi, lo, lo, hi, hi, lo, lo, D))
+-            else:
+-                lo, hi = ("-128", "127") if m == "packsswb" else ("0", "255")
+-                e("{ XMM s_ = %s, d_ = %s, r_; for (int k = 0; k < 8; k++) { int a = d_.h[k], b = s_.h[k]; r_.b[k] = (uint8_t)(a > %s ? %s : a < %s ? %s : a); r_.b[k + 8] = (uint8_t)(b > %s ? %s : b < %s ? %s : b); } %s = r_; }"
+-                  % (src, D, hi, hi, lo, lo, hi, hi, lo, lo, D))
+-            return True
++            e("{ XMM s_ = %s, d_ = %s; %s = rt_%s(d_, s_); }" % (src, D, D, m)); return True
+         if m == "pmuludq" and src:
+             e("{ XMM s_ = %s, d_ = %s, r_; r_.q[0] = (uint64_t)d_.u[0] * s_.u[0]; r_.q[1] = (uint64_t)d_.u[2] * s_.u[2]; %s = r_; }" % (src, D, D)); return True
+         if m == "pmuldq" and src:
+@@ -1182,7 +1203,7 @@ class FuncGen:
+         if m == "psadbw" and src:
+             e("{ XMM s_ = %s, d_ = %s, r_ = {0}; for (int h = 0; h < 2; h++) { uint32_t t = 0; for (int k = 0; k < 8; k++) { int v = d_.b[h*8+k] - s_.b[h*8+k]; t += v < 0 ? -v : v; } r_.q[h] = t; } %s = r_; }" % (src, D, D)); return True
+         if m == "pshufb" and src:
+-            e("{ XMM s_ = %s, d_ = %s, r_; for (int k = 0; k < 16; k++) r_.b[k] = (s_.b[k] & 0x80) ? 0 : d_.b[s_.b[k] & 15]; %s = r_; }" % (src, D, D)); return True
++            e("{ XMM s_ = %s, d_ = %s; %s = rt_pshufb(d_, s_); }" % (src, D, D)); return True
+         if m == "shufps" and imm is not None:
+             e("{ XMM s_ = %s, d_ = %s; d_.vu = __builtin_shufflevector(d_.vu, s_.vu, %d, %d, %d, %d); %s = d_; }"
+               % (S_(ops[1]), D, imm & 3, (imm >> 2) & 3, 4 + ((imm >> 4) & 3), 4 + ((imm >> 6) & 3), D)); return True
+@@ -1211,11 +1232,7 @@ class FuncGen:
+             idx = ", ".join(str(n + k if imm >> k & 1 else k) for k in range(n))
+             e("{ XMM s_ = %s, d_ = %s; d_.v%s = __builtin_shufflevector(d_.v%s, s_.v%s, %s); %s = d_; }" % (S_(ops[1]), D, f, f, f, idx, D)); return True
+         if m in ("pmovsxdq", "pmovzxdq", "pmovsxwd", "pmovzxwd", "pmovsxbd", "pmovzxbd", "pmovsxbw", "pmovzxbw", "pmovsxwq", "pmovzxwq", "pmovsxbq", "pmovzxbq") and src:
+-            sf = m[4]; a, b = m[6], m[7]   # p m o v [s/z] x a b
+-            sw = {"b": 1, "w": 2, "d": 4}[a]; dw = {"w": 2, "d": 4, "q": 8}[b]; n = 16 // dw
+-            sl = {1: "c" if sf == "s" else "b", 2: "h" if sf == "s" else "w", 4: "i" if sf == "s" else "u"}[sw]
+-            dl = {2: "w", 4: "u", 8: "q"}[dw]
+-            e("{ XMM s_ = %s, r_; for (int k = 0; k < %d; k++) r_.%s[k] = (%s)s_.%s[k]; %s = r_; }" % (src, n, dl, U[dw] if sf == "z" else "%s)(%s" % (U[dw], S[dw]), sl, D)); return True
++            e("%s = rt_%s(%s);" % (D, m, src)); return True
+         if m == "movshdup" and src:
+             e("{ XMM s_ = %s; s_.vu = __builtin_shufflevector(s_.vu, s_.vu, 1, 1, 3, 3); %s = s_; }" % (src, D)); return True
+         if m == "movsldup" and src:
+@@ -1241,11 +1258,11 @@ class FuncGen:
+             "cvtpd2ps": "r_.q[1] = 0; r_.f[0] = (float)s_.d[0]; r_.f[1] = (float)s_.d[1];",
+             "cvtdq2ps": "r_.vf = __builtin_convertvector(s_.vi, v4f);",
+             "cvtdq2pd": "r_.d[0] = s_.i[0]; r_.d[1] = s_.i[1];",
+-            "cvtps2dq": "for (int k = 0; k < 4; k++) r_.i[k] = cvt_i32(sse_round(c, s_.f[k]));",
++            "cvtps2dq": "r_ = rt_cvtps2dq(C.mxcsr, s_);",
+             # out of range or NaN -> 0x80000000 like SSE (convert only in-range lanes: out-of-range is poison)
+             "cvttps2dq": "v4i bad_ = (s_.vf != s_.vf) | (s_.vf >= 2147483648.0f) | (s_.vf < -2147483648.0f); "
+                          "r_.vi = VSEL(bad_, V4I_MIN, __builtin_convertvector(VSEL(bad_, (v4f){0}, s_.vf), v4i));",
+-            "cvtpd2dq": "r_.q[1] = 0; r_.i[0] = cvt_i32(sse_round(c, s_.d[0])); r_.i[1] = cvt_i32(sse_round(c, s_.d[1]));",
++            "cvtpd2dq": "r_.q[1] = 0; r_.i[0] = cvt_i32(rt_sse_round(c, s_.d[0])); r_.i[1] = cvt_i32(rt_sse_round(c, s_.d[1]));",
+             "cvttpd2dq": "r_.q[1] = 0; r_.i[0] = cvt_i32(s_.d[0]); r_.i[1] = cvt_i32(s_.d[1]);",
+         }
+         if m in conv and src:
+@@ -1263,7 +1280,20 @@ class FuncGen:
+         if m == "phminposuw" and src:   # SSE4.1: the smallest unsigned word and its index (the first, on a tie)
+             e("{ XMM s_ = %s, r_ = {0}; int k_ = 0; for (int k = 1; k < 8; k++) if (s_.w[k] < s_.w[k_]) k_ = k; r_.w[0] = s_.w[k_]; r_.w[1] = (uint16_t)k_; %s = r_; }" % (src, D)); return True
+         if m == "palignr" and imm is not None:
+-            e("{ XMM s_ = %s, d_ = %s, r_ = {0}; uint8_t t[32]; memcpy(t, &s_, 16); memcpy(t + 16, &d_, 16); for (int k = 0; k < 16; k++) r_.b[k] = k + %d < 32 ? t[k + %d] : 0; %s = r_; }" % (S_(ops[1]), D, imm, imm, D)); return True
++            if imm >= 32:
++                e("{ XMM s_ = %s; (void)s_; %s = (XMM){0}; }" % (S_(ops[1]), D))
++            elif imm == 0:
++                e("%s = %s;" % (D, S_(ops[1])))
++            elif imm == 16:
++                e("{ XMM s_ = %s; (void)s_; }" % S_(ops[1]))
++            elif imm < 16:
++                idx = ", ".join(str(imm + k) for k in range(16))
++                e("{ XMM s_ = %s, d_ = %s; d_.vb = __builtin_shufflevector(s_.vb, d_.vb, %s); %s = d_; }" % (S_(ops[1]), D, idx, D))
++            else:
++                sh = imm - 16
++                idx = ", ".join(str(sh + k) for k in range(16))
++                e("{ XMM s_ = %s, d_ = %s; (void)s_; v16b z_ = {0}; d_.vb = __builtin_shufflevector(d_.vb, z_, %s); %s = d_; }" % (S_(ops[1]), D, idx, D))
++            return True
+         return False
+ 
+     # -- x87 (rare: CRT math) --
+@@ -1602,11 +1632,16 @@ def write_module_tables(outdir, module, pe, allimp):
+             f.write("void rt_register_module_tls(const GModule *m, uint64_t start, uint64_t end, uint64_t index, uint32_t zero);\n")
+             f.write("__attribute__((constructor)) static void register_tls(void) { rt_register_module_tls(&gmod_%s, 0x%xull, 0x%xull, 0x%xull, %d); }\n"
+                     % (m, t["start"], t["end"], t["index"], t["zero"]))
+-        # exports called through another module's import table (I_<dll>_dll_<name>): load the DLL on first use, then run the code
++        # exports called through another module's import table (I_<dll>_dll_<name>): load the DLL on first use, then call directly
+         dll = module.lower() + ".dll"
++        f.write("static int gmod_%s_ready;\n" % m)
+         for name, addr in sorted(pe.exports.items()):
+             if name.startswith("#"): continue
+-            f.write("void I_%s(CPU *c) { rt_module_call(c, &gmod_%s, 0x%xull); }\n" % (cname(dll + "!" + name), m, addr))
++            if addr in TR.funcs_set:
++                f.write("void I_%s(CPU *c) { if (__builtin_expect(!__atomic_load_n(&gmod_%s_ready, __ATOMIC_ACQUIRE), 0)) rt_module_ensure(c, &gmod_%s, &gmod_%s_ready); F_%x(c); c->rsp -= 8; }\n"
++                        % (cname(dll + "!" + name), m, m, m, addr))
++            else:
++                f.write("void I_%s(CPU *c) { rt_module_call(c, &gmod_%s, 0x%xull); }\n" % (cname(dll + "!" + name), m, addr))
+         f.write("__attribute__((constructor)) static void register_module(void) { rt_register_module(&gmod_%s); }\n" % m)
+ 
+ 

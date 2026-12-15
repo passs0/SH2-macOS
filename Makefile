@@ -40,7 +40,7 @@ MACOS_MIN = 15.0
 GEN_DEBUG ?=
 GEN_CFLAGS = -O2 -DRT_RELAX_FP -mcpu=apple-m1 $(GEN_DEBUG) $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(GEN_WARN) -I$(FW)/runtime
 include $(FW)/recomp.mk
-CFLAGS := $(filter-out -O1 -g,$(CFLAGS)) -O3
+CFLAGS := $(filter-out -O1 -g,$(CFLAGS)) -O3 -mcpu=apple-m1
 LDFLAGS += -mmacosx-version-min=$(MACOS_MIN) -Wl,-dead_strip -Wl,-S,-x   # (-S -x: no debug info, no local symbols: 12 MB less)
 # Apple's Metal Shader Converter (developer.apple.com/metal/shader-converter): the game's shaders are DXIL, and
 # src/render/rn_shader.m converts them with its library. Its installer puts it in /usr/local.

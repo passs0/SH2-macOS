@@ -37,7 +37,8 @@ static void rhi_LockStagingBuffer(CPU *c) {
     if (!rn_cmd_done(r->size)) { static int k; if (k++ < 6) RN_LOG("lock waits: fence %llx ticket %x, copy in %llu, now %llu, from %llx\n", (unsigned long long)A2, A2 ? rd32(A2 + 0x20) : 0, (unsigned long long)r->size, (unsigned long long)rn_cmd_seq(), (unsigned long long)rd64(c->rsp)); }
     if (!rn_cmd_done(r->size)) { rn_cmd_wait(r->size); nwaits++; }      // the copy has run by the time the engine reads
     nlocks++;
-    { id<MTLBuffer> b = (__bridge id<MTLBuffer>)r->obj; static int k; if (b.length <= 64 && getenv("RT_RN_DEBUG_READBACK") && k++ % 200 == 0) { float *f = b.contents; RN_LOG("readback of %u bytes: %g %g %g %g\n", (unsigned)b.length, f[0], f[1], f[2], f[3]); } }
+    { static int dbg = -1; if (dbg < 0) dbg = getenv("RT_RN_DEBUG_READBACK") != NULL;
+      id<MTLBuffer> b = (__bridge id<MTLBuffer>)r->obj; static int k; if (dbg && b.length <= 64 && k++ % 200 == 0) { float *f = b.contents; RN_LOG("readback of %u bytes: %g %g %g %g\n", (unsigned)b.length, f[0], f[1], f[2], f[3]); } }
     RET(G((uint8_t *)((__bridge id<MTLBuffer>)r->obj).contents + off));
 }
 static void rhi_UnlockStagingBuffer(CPU *c) { }
@@ -130,7 +131,7 @@ void rn_readback_build(void) {
     rn_rhi_set(26, rhi_CreateStagingBuffer);
     rn_rhi_set(27, rhi_LockStagingBuffer); rn_rhi_set(28, rhi_UnlockStagingBuffer);
     rn_rhi_set(29, rhi_LockStagingBuffer_RenderThread); rn_rhi_set(30, rhi_UnlockStagingBuffer);
-    rn_ctx_set(28, ctx_CopyToStagingBuffer); rn_ctx_set(29, ctx_WriteGPUFence);
+    rn_ctx_set(28, ctx_CopyToStagingBuffer); rn_ctx_set_fast(29, ctx_WriteGPUFence);
     rn_rhi_set(94, rhi_CreateRenderQuery); rn_rhi_set(99, rhi_GetRenderQueryResult);
     rn_ctx_set(46, ctx_BeginRenderQuery); rn_ctx_set(47, ctx_EndRenderQuery);
     rn_rhi_set(97, rhi_BeginRenderQuery_TopOfPipe); rn_rhi_set(98, rhi_EndRenderQuery_TopOfPipe);

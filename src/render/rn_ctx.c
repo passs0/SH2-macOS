@@ -26,6 +26,7 @@ static const gfn pooled[] = {
 #undef X
 };
 void rn_ctx_set(int slot, gfn fn) { impl[slot] = fn; vtable[slot] = rt_host_fn(pooled[slot], "IRHICommandContext (Metal)"); }
+void rn_ctx_set_fast(int slot, gfn fn) { impl[slot] = fn; vtable[slot] = rt_host_fn(fn, "IRHICommandContext (Metal)"); }
 
 static void ctx_GetPipeline(CPU *c) { RET(1); }   // slot 1: ERHIPipeline::Graphics
 
@@ -41,6 +42,6 @@ void rn_ctx_build(void) {
 #undef X
     };
     for (int i = 0; i < CTX_SLOT_COUNT; i++) vtable[i] = rt_host_fn(traps[i], names[i]);
-    rn_ctx_set(1, ctx_GetPipeline);
+    rn_ctx_set_fast(1, ctx_GetPipeline);
     rn_ctx.vtable = G(vtable);
 }

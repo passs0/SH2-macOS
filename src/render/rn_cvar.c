@@ -110,10 +110,11 @@ static void metalfx(CPU *c) {
     wr32(GA_DLSS_LISTED, 1);
     if (!looked) { looked = 1; dlss = find(c, "r.NGX.DLSS.Enable"); quality = find(c, "r.NGX.DLSS.Quality"); fsr = find(c, "r.FidelityFX.FSR3.Enabled"); mode = find(c, "r.FidelityFX.FSR3.QualityMode");
         RN_LOG("MetalFX: r.NGX.DLSS.Enable %s, r.NGX.DLSS.Quality %s, r.FidelityFX.FSR3.Enabled %s, r.FidelityFX.FSR3.QualityMode %s\n", dlss ? "found" : "missing", quality ? "found" : "missing", fsr ? "found" : "missing", mode ? "found" : "missing"); }
-    const char *force = getenv("RT_RN_METALFX");
+    static const char *force; static int force_init, fsr_test = -1, mfx_probe_on = -1;
+    if (!force_init) { force_init = 1; force = getenv("RT_RN_METALFX"); fsr_test = getenv("RT_RN_FSR_TEST") != NULL; mfx_probe_on = getenv("RT_RN_MFX_PROBE") != NULL; }
     if (!fsr || (!dlss && !force)) return;
     int on = force ? atoi(force) : (dlss && get_int(c, dlss) != 0) || lib_on == 1;
-    if (getenv("RT_RN_FSR_TEST") && !get_int(c, fsr)) set_var(c, fsr, 1, SET_BY_GAME);      // (FSR 3 itself, for a test run: with RT_RN_METALFX=0)
+    if (fsr_test && !get_int(c, fsr)) set_var(c, fsr, 1, SET_BY_GAME);      // (FSR 3 itself, for a test run: with RT_RN_METALFX=0)
     int q = quality ? get_int(c, quality) : 1;
     if (lib_on == 1 && lib_mode >= 2 && !(dlss && get_int(c, dlss))) q = lib_mode == 2 ? 3 : lib_mode == 3 ? 2 : lib_mode == 4 ? 1 : lib_mode == 5 ? 0 : lib_mode == 6 ? -1 : -2;
     if (on != was) RN_LOG("MetalFX: the menu's DLSS is %s (quality %d)\n", on ? "on" : "off", q);
@@ -144,7 +145,8 @@ static void metalfx(CPU *c) {
     static uint64_t dlssg, fi; static int looked_fg;
     wr32(GA_DLSS_FG_LISTED, 1);
     if (!looked_fg) { looked_fg = 1; dlssg = find(c, "r.Streamline.DLSSG.Enable"); fi = find(c, "r.FidelityFX.FI.Enabled"); RN_LOG("MetalFX: r.Streamline.DLSSG.Enable %s, r.FidelityFX.FI.Enabled %s\n", dlssg ? "found" : "missing", fi ? "found" : "missing"); }
-    const char *ff = getenv("RT_RN_FRAMEGEN");
+    static const char *ff; static int ff_init;
+    if (!ff_init) { ff_init = 1; ff = getenv("RT_RN_FRAMEGEN"); }
     // The menu's Frame Generation choice is the byte the game keeps at 0x147fcb911; applying the settings (F_1412190b0)
     // leaves at 0x147d0c4f8 which kind is on: 1 with DLSS (the preset GFXSettingsAdv_DLSSFG_On), 2 with FSR 3
     // (GFXSettingsAdv_FSR3FI_On), -1 none. With DLSS chosen the game gets no further than asking for its DLSS module, so
@@ -193,7 +195,7 @@ static void metalfx(CPU *c) {
             // FSR's sharpening, which the game turns on with FSR 3 and leaves on: with it FSR's last pass is another
             // shader (44723f025d27, then a94a326be0b5 to sharpen) than the one MetalFX takes the place of (3c4bc4076a35)
             if (idle % 60 == 0 && sharp) { if (idle == 60) RN_LOG("MetalFX: FSR 3's sharpening off (r.FidelityFX.FSR3.Sharpness 0)\n"); set_var(c, sharp, 0, SET_BY_GAME); }
-            if ((idle == 600 || idle == 1) && getenv("RT_RN_MFX_PROBE")) { extern void rn_metalfx_probe(void); rn_metalfx_probe(); RN_LOG("MetalFX probe (idle %d):\n", idle); }
+            if ((idle == 600 || idle == 1) && mfx_probe_on) { extern void rn_metalfx_probe(void); rn_metalfx_probe(); RN_LOG("MetalFX probe (idle %d):\n", idle); }
         }
     } else { idle = 0; running = -1; }
     last_stamp = st;
@@ -224,8 +226,9 @@ static void timed(CPU *c) {
 // RT_RN_HDR_DEVICE=<device>,<gamut> sets others, to try.
 static void hdr_device(CPU *c) {
     // RT_RN_HDR_FORCE=<frames>: the game's own UGameUserSettings::EnableHDRDisplayOutput(true, 1000) after that many ticks (a test)
-    { static int n; const char *f = getenv("RT_RN_HDR_FORCE");
-      if (f && ++n == atoi(f)) { uint64_t eng = rd64(0x1482d1c38ull), g[1] = { eng }, st = eng ? guest_call(c, 0x145088d80ull, 1, g) : 0;
+    { static int n, force_frames = -1;
+      if (force_frames < 0) { const char *f = getenv("RT_RN_HDR_FORCE"); force_frames = f ? atoi(f) : 0; }
+      if (force_frames && ++n == force_frames) { uint64_t eng = rd64(0x1482d1c38ull), g[1] = { eng }, st = eng ? guest_call(c, 0x145088d80ull, 1, g) : 0;
           if (st) { uint64_t a[3] = { st, 1, 1000 }; guest_call(c, 0x144b2b8e0ull, 3, a); RN_LOG("HDR forced on through the game's settings\n"); } } }
     static uint64_t dev, gamut; static int was = -1;
     int on = rd8(0x14825f5f5ull) && rd8(0x14825f5f4ull);     // GRHISupportsHDROutput, the cached IsHDREnabled
@@ -234,9 +237,9 @@ static void hdr_device(CPU *c) {
     static int frames;
     if (was != on) { was = on; frames = 0; }
     if (++frames == 30) RN_LOG("HDR %s: r.HDR.Display.OutputDevice %d, ColorGamut %d\n", on ? "on" : "off", get_int(c, dev), get_int(c, gamut));
-    const char *e = getenv("RT_RN_HDR_DEVICE"); int d = 3, g = 2;
-    if (e) sscanf(e, "%d,%d", &d, &g);
-    if (!on) d = g = 0;
+    static int hdr_d = -1, hdr_g = -1;
+    if (hdr_d < 0) { hdr_d = 3; hdr_g = 2; const char *e = getenv("RT_RN_HDR_DEVICE"); if (e) sscanf(e, "%d,%d", &hdr_d, &hdr_g); }
+    int d = on ? hdr_d : 0, g = on ? hdr_g : 0;
     if (get_int(c, dev) != d || get_int(c, gamut) != g) { set_var(c, dev, d, SET_BY_CONSOLE); set_var(c, gamut, g, SET_BY_CONSOLE); }
 }
 // The resolution chosen in the game's options, when the game is borderless: with HDR on it always is, at the
@@ -319,11 +322,9 @@ static void rhi_Tick(CPU *c) {
     wr32(GA_XESS_LISTED, 0);
     // FSR 3: the plugin's own backend that works through the RHI (its other one is a Direct3D 12 library)
     apply(c, "r.FidelityFX.FSR3.UseRHI=1,r.FidelityFX.FSR3.UseNativeDX12=0");
-    // Apple Silicon performance & memory tuning for 1080p+ 40+ FPS:
-    // - Cap texture streaming pool to 1536 MB so 16 GB Macs avoid unified memory swap thrashing.
-    // - Replace Virtual Shadow Maps with fast Cascaded Shadow Maps (saves ~1.5 GB render targets + GPU time).
-    // - Tune Lumen probe density & Volumetric Fog grid while preserving SH2's atmosphere.
-    // - Disable 32k-quad LensFlareBlur & use balanced LOD distances.
+    // Visually-neutral Apple Silicon memory & hitch tuning:
+    // - Scale texture streaming pool (1024 / 1536 / 2048 MB) to system RAM & clamp to VRAM budget.
+    // - Bound render target pool, disable bulk shader-on-load spikes, limit PSO cache batch time, disable LensFlare.
     apply_tuning(c);
     apply_streaming(c);
     { const char *d = getenv("RT_RN_DETAIL");

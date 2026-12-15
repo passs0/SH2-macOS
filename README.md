@@ -35,8 +35,9 @@ Measured at 1080p with MetalFX Balanced (the game renders `1130x636`), Epic pres
 
 | Mode | Render rate | Output | GPU time per rendered frame |
 | :--- | :--- | :--- | :--- |
-| Frame generation off | ~37 FPS | ~37 FPS | ~27 ms |
-| Frame generation on | ~29 FPS | ~57 FPS | ~35 ms |
+| Frame generation off (apartment room) | ~37 FPS | ~37 FPS | ~27 ms |
+| Frame generation on (apartment room) | ~29 FPS | ~57 FPS | ~35 ms |
+| FSR 4 (`int8-lite`) + Frame generation (25 min town gameplay) | ~21 FPS avg (15–41 FPS) | ~42 FPS avg (up to ~80 FPS) | ~80 ms (~0.1 ms FSR 4 CPU encode) |
 
 - **The GPU is the limit, not the port's CPU side.** The render thread needs about 19 ms of CPU per frame against 35 ms of GPU, and a profile-guided build of the translated code changed nothing measurable (19.2 to 18.8 ms).
 - **Where the GPU time goes:** Lumen's screen probes, the volumetric fog pass (about 5 ms), and a full-resolution compute pass (about 3.4 ms). These are the game's own passes; an M2 Pro has a fraction of the power of the desktop GPUs it was tuned for.
@@ -45,6 +46,8 @@ Measured at 1080p with MetalFX Balanced (the game renders `1130x636`), Epic pres
 ## Known limitations
 
 - **Hitches while walking into new areas (100-800 ms, one every 5-10 s):** measured with `RT_RN_*` hitch logging, about 80% of each hitch is the engine's own translated CPU code and only about 15% is the Metal layer or pipeline creation, so there is no cheap fix in the renderer.
+- **Occasional 1-3 s freezes on 16 GB Macs:** Metal allocations (~5 GB) combined with Unreal Engine 5's mapped and writable memory footprint can trigger macOS paging and asset-streaming stalls; closing background apps or lowering texture/shadow quality helps.
+- **Delayed level streaming:** moving quickly into a new area can occasionally outpace background level streaming, briefly showing empty space with floating doors until the geometry finishes loading in.
 - **Frame rate:** GPU-bound by the engine's Lumen, volumetric fog and compute passes.
 
 ## Install

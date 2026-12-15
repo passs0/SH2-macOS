@@ -259,6 +259,17 @@ static void apply_tuning(CPU *c) {
     // Only visually-neutral memory/overhead tuning by default so SH2's lighting, shadows, and atmosphere stay authentic.
     apply(c, "r.Streaming.PoolSize=1536,r.LensFlareQuality=0");
 }
+static void apply_streaming(CPU *c) {
+    // Spread UE5 level streaming and GC across frames to reduce 1-3s traversal hitches without altering visuals.
+    apply(c, "s.AsyncLoadingTimeLimit=2.0,s.PriorityAsyncLoadingExtraTime=1.0,"
+             "s.LevelStreamingActorsUpdateTimeLimit=2.0,"
+             "s.LevelStreamingComponentsRegistrationGranularity=1,"
+             "s.LevelStreamingComponentsUnregistrationGranularity=1,"
+             "s.UnregisterComponentsTimeLimit=1.0,"
+             "gc.TimeBetweenPurgingPendingKillObjects=60,"
+             "gc.IncrementalBeginDestroyEnabled=1,"
+             "gc.NumRetriesBeforeForcingGC=10");
+}
 // RT_RN_CVAR_FILE=<path>: console variables to set in a running game (a debugging aid): "name=value" lines, applied
 // when the file appears (it is deleted once read). Checked every 30 frames.
 static void cvar_file(CPU *c) {
@@ -295,6 +306,7 @@ static void rhi_Tick(CPU *c) {
     // - Tune Lumen probe density & Volumetric Fog grid while preserving SH2's atmosphere.
     // - Disable 32k-quad LensFlareBlur & use balanced LOD distances.
     apply_tuning(c);
+    apply_streaming(c);
     { const char *d = getenv("RT_RN_DETAIL");
       if (d && !strcmp(d, "low")) apply(c, "r.StaticMeshLODDistanceScale=4,foliage.LODDistanceScale=0.25,r.SkeletalMeshLODBias=2"); }
     // Most of a scene's vertices are instances of small meshes (grass, leaves, clutter), drawn indirectly with the

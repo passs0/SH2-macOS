@@ -61,8 +61,9 @@ __attribute__((constructor)) static void maybe_load_fsr4(void) {
         return;
     }
 
-    char exe[PATH_MAX], contents[PATH_MAX], hook[PATH_MAX], root[PATH_MAX], assets[PATH_MAX];
+    char exe[PATH_MAX], contents[PATH_MAX], hook[PATH_MAX], root[PATH_MAX], assets[PATH_MAX], anr[PATH_MAX];
     const char *resolved_hook = NULL;
+    const char *home = getenv("HOME");
     uint32_t n = sizeof exe;
     if (_NSGetExecutablePath(exe, &n) == 0) {
         char *slash = strrchr(exe, '/');
@@ -79,13 +80,14 @@ __attribute__((constructor)) static void maybe_load_fsr4(void) {
                     snprintf(assets, sizeof assets, "%s/Resources/FSR4/BottleRuntime", contents);
                     setenv("FSR4_ROOT", root, 0);
                     setenv("FSR4_BOTTLE_ASSETS", assets, 0);
+                    snprintf(anr, sizeof anr, "%s/Resources/FSR4/ANR", contents);
+                    if (access(anr, R_OK) == 0) setenv("FSR4_ANR_RUNTIME", anr, 0);
                 }
             }
         }
     }
 
     if (!resolved_hook) {
-        const char *home = getenv("HOME");
         if (!home) return;
         snprintf(hook, sizeof hook,
                  "%s/Library/Application Support/fsr4-native-macos/dist/crossover/D3DMetal.framework/Versions/A/libfsr4hook.dylib",
@@ -96,6 +98,11 @@ __attribute__((constructor)) static void maybe_load_fsr4(void) {
         snprintf(assets, sizeof assets, "%s/BottleRuntime", root);
         setenv("FSR4_ROOT", root, 0);
         setenv("FSR4_BOTTLE_ASSETS", assets, 0);
+    }
+
+    if (!getenv("FSR4_ANR_RUNTIME") && home) {
+        snprintf(anr, sizeof anr, "%s/Library/Application Support/fsr4-native-macos/ANR", home);
+        if (access(anr, R_OK) == 0) setenv("FSR4_ANR_RUNTIME", anr, 0);
     }
 
     setenv("FSR4_REPLACE", "1", 0);

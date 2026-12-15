@@ -89,6 +89,11 @@ FSR4_CACHE="$ROOT/build/fsr4-cache"
 if [[ "${SH2_BUNDLE_FSR4:-1}" == "1" ]]; then
     FSR4_HOOK_LOCAL="$HOME/Library/Application Support/fsr4-native-macos/dist/crossover/D3DMetal.framework/Versions/A/libfsr4hook.dylib"
     FSR4_ASSETS_LOCAL="$HOME/Library/Application Support/fsr4-native-macos/BottleRuntime"
+    FSR4_ANR_LOCAL="$HOME/Library/Application Support/fsr4-native-macos/ANR"
+    if [[ ( ! -f "$FSR4_HOOK_LOCAL" || ! -d "$FSR4_ASSETS_LOCAL" ) && -d "/Applications/FSR4Mac.app" ]]; then
+        FSR4_HOOK_LOCAL="/Applications/FSR4Mac.app/Contents/Resources/CrossOver/libfsr4hook.dylib"
+        FSR4_ASSETS_LOCAL="/Applications/FSR4Mac.app/Contents/Resources/NativeRuntime"
+    fi
     if [[ ! -f "$FSR4_HOOK_LOCAL" || ! -d "$FSR4_ASSETS_LOCAL" ]]; then
         mkdir -p "$FSR4_CACHE"
         FSR4_URL=$(curl -fsSL "https://api.github.com/repos/pikandchute/fsr4-native-macos/releases/latest" \
@@ -107,6 +112,12 @@ if [[ "${SH2_BUNDLE_FSR4:-1}" == "1" ]]; then
         cp -f "$FSR4_HOOK_LOCAL" "$APP_OUT/Contents/Frameworks/libfsr4hook.dylib"
         codesign --force --sign - "$APP_OUT/Contents/Frameworks/libfsr4hook.dylib" >/dev/null 2>&1 || true
         cp -R "$FSR4_ASSETS_LOCAL/." "$APP_OUT/Contents/Resources/FSR4/BottleRuntime/"
+        if [[ "${SH2_BUNDLE_ANR:-1}" == "1" && -d "$FSR4_ANR_LOCAL" ]]; then
+            mkdir -p "$APP_OUT/Contents/Resources/FSR4/ANR" "$APP_OUT/Contents/Resources/FSR4/dist/crossover"
+            cp -R "$FSR4_ANR_LOCAL/." "$APP_OUT/Contents/Resources/FSR4/ANR/"
+            printf 'schema=fsr4.fg.settings.v1\nmode=%s\n' "${SH2_ANR_MODE:-anr}" \
+                > "$APP_OUT/Contents/Resources/FSR4/dist/crossover/fg-settings.conf"
+        fi
     fi
 fi
 if [[ "${SH2_NO_INSTALL:-0}" != "1" ]]; then

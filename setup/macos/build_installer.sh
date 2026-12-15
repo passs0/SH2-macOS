@@ -86,8 +86,10 @@ cp "${SETUP}/licenses/DirectXShaderCompiler/LICENSE.TXT" "${SETUP}/licenses/Dire
 printf 'libdxcompiler.dylib and the headers in include/dxc: the DirectX Shader Compiler by Microsoft Corporation.\nhttps://github.com/microsoft/DirectXShaderCompiler\nIts licence is LICENSE.TXT, its third-party notices ThirdPartyNotices.txt, both in this folder.\n' > "${PRE}/THIRD_PARTY.txt"
 
 sed -e "s/@VERSION@/${VERSION}/g" -e "s/@MIN_MACOS@/${MIN_MACOS}/g" "${SETUP}/InstallerInfo.plist" > "${INSTALLER}/Contents/Info.plist"
-xcrun swiftc -O -swift-version 5 -target "arm64-apple-macos${MIN_MACOS}" "${SETUP}/Installer.swift" -o "${INSTALLER}/Contents/MacOS/installer"
-[[ -f "${SETUP}/WelcomeImage.png" ]] && cp "${SETUP}/WelcomeImage.png" "${INSTALLER}/Contents/Resources/"
+xcrun swiftc -parse-as-library -Osize -Xlinker -dead_strip -swift-version 5 -target "arm64-apple-macos${MIN_MACOS}" \
+    -framework SwiftUI -framework AppKit -framework CryptoKit -framework UniformTypeIdentifiers \
+    "${SETUP}/Installer.swift" -o "${INSTALLER}/Contents/MacOS/installer"
+strip -rSTx "${INSTALLER}/Contents/MacOS/installer" 2>/dev/null || true
 # The installer's icon: docs/logo.png, else the local app build's icon; without either, the default app icon
 ICON_SRC=""
 [[ -f "${ROOT}/docs/logo.png" ]] && ICON_SRC="${ROOT}/docs/logo.png"

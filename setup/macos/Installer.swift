@@ -1,829 +1,709 @@
-// SILENT HILL 2 Recomp installer for macOS.
+// SILENT HILL 2 Recomp — native SwiftUI macOS App Compiler.
 //
-//   Welcome -> Install Location -> Choose Components -> Game Files -> Installing -> Completed
-//
-// Unlike a normal installer it carries no game: it carries this project's source
-// (Contents/Resources/source) and builds the game from the user's own copy of
-// SILENT HILL 2, by running scripts/build.sh in a work folder. It also carries Apple's Metal Shader Converter
-// (source/prebuilt/metal-shaderconverter), which the build links and the game uses to convert its shaders.
+// Single-window macOS interface modeled after REO-macOS's Outbreak Compiler:
+// pick or drop your GOG SILENT HILL 2 folder or setup_*.exe installer,
+// adjust packaging options, and build SILENT HILL 2.app.
 //
 // build_installer.sh compiles this into "Install SILENT HILL 2 Recomp.app".
 
 import AppKit
 import CryptoKit
+import SwiftUI
+import UniformTypeIdentifiers
 
-let appName = "SILENT HILL 2 Recomp"
-let setupTitle = "SILENT HILL 2 Recomp Setup"
-let bundleID = "com.nightsightproductions.sh2-recomp"
-let gameTitle = "SILENT HILL 2"
-let gameAppName = "SILENT HILL 2"   // the installed app: "SILENT HILL 2.app"
-let gameFolderMark = "SHProto.exe"   // what the game folder is known by: Unreal's launcher in its root
-let gameExePath = "SHProto/Binaries/Win64/SHProto-Win64-Shipping.exe"   // the engine's executable, the one that is translated
-let gameExeName = "SHProto-Win64-Shipping.exe"
-let gogFolder = "SILENT HILL 2"
-// SHProto-Win64-Shipping.exe of the GOG release this project supports, as shipped, by SHA-256 (must match
-// scripts/build.sh and the Makefile).
-let supportedReleases = [
-    "0ed4160d735a0f5ec44530e0a5979eee8c1c1bc12f447eb9bf1b20e2db6daf2c": "GOG",
-]
+// MARK: - Constants & Detection
 
-// MARK: - Install state
+enum SH2Constants {
+    static let appName = "SILENT HILL 2 Recomp"
+    static let gameTitle = "SILENT HILL 2"
+    static let gameAppName = "SILENT HILL 2"
+    static let gameExePath = "SHProto/Binaries/Win64/SHProto-Win64-Shipping.exe"
+    static let gameExeName = "SHProto-Win64-Shipping.exe"
+    static let gogFolder = "SILENT HILL 2"
 
-final class InstallState {
-    var installDir = URL(fileURLWithPath: "/Applications")
-    var desktopShortcut = true
-    var gameApp: URL?   // the game folder (contains SHProto.exe)
-    var release: String?   // "GOG", once the game folder is checked
+    // SHProto-Win64-Shipping.exe of the GOG 1.0.10 release (build 79785), by SHA-256.
+    static let supportedReleases: [String: String] = [
+        "0ed4160d735a0f5ec44530e0a5979eee8c1c1bc12f447eb9bf1b20e2db6daf2c": "GOG 1.0.10",
+    ]
 
-    let resources = Bundle.main.resourceURL!
-    var sourceDir: URL { resources.appendingPathComponent("source") }
-    var installedApp: URL { installDir.appendingPathComponent("\(gameAppName).app") }
-
-    // Temporary build folder: the translated code and objects (about 5 GB) live here
-    // during installation and are deleted afterwards.
     static var workDir: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/SH2-Recomp")
     }
+
+    static var appSupportDir: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/sh2-recomp")
+    }
 }
 
-func directorySize(_ url: URL) -> Int64 {
-    var total: Int64 = 0
-    if let e = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey]) {
-        for case let f as URL in e {
-            total += Int64((try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+enum BuildError: LocalizedError {
+    case message(String)
+    var errorDescription: String? {
+        if case .message(let s) = self { return s }
+        return nil
+    }
+}
+
+// MARK: - Game Discovery & Validation
+
+enum GameLocator {
+    static func executable(in dir: URL) -> URL {
+        dir.appendingPathComponent(SH2Constants.gameExePath)
+    }
+
+    static func isGameFolder(_ url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: executable(in: url).path)
+    }
+
+    static func gogInstaller(in url: URL) -> URL? {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return nil }
+        if !isDir.boolValue {
+            let name = url.lastPathComponent.lowercased()
+            return name.hasPrefix("setup_silent_hill_2") && name.hasSuffix(".exe") && !name.contains("deluxe") ? url : nil
+        }
+        let items = (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []
+        return items.first {
+            let name = $0.lastPathComponent.lowercased()
+            return name.hasPrefix("setup_silent_hill_2") && name.hasSuffix(".exe") && !name.contains("deluxe")
         }
     }
-    return total
-}
 
-func formatSize(_ bytes: Int64) -> String {
-    ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-}
-
-func gameExecutable(_ dir: URL) -> URL { dir.appendingPathComponent(gameExePath) }
-
-func isGameApp(_ url: URL) -> Bool {
-    FileManager.default.fileExists(atPath: gameExecutable(url).path)
-}
-
-func gogInstallerIn(_ url: URL) -> URL? {
-    let fm = FileManager.default
-    var isDir: ObjCBool = false
-    guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return nil }
-    if !isDir.boolValue {
-        let name = url.lastPathComponent.lowercased()
-        return name.hasPrefix("setup_silent_hill_2") && name.hasSuffix(".exe") && !name.contains("deluxe") ? url : nil
+    static func isGogInstaller(_ url: URL) -> Bool {
+        gogInstaller(in: url) != nil
     }
-    let items = (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []
-    return items.first {
-        let name = $0.lastPathComponent.lowercased()
-        return name.hasPrefix("setup_silent_hill_2") && name.hasSuffix(".exe") && !name.contains("deluxe")
+
+    static func sha256(of url: URL) -> String? {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? h.close() }
+        var hasher = SHA256()
+        while let chunk = try? h.read(upToCount: 1 << 20), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
-}
 
-func isGogInstaller(_ url: URL) -> Bool {
-    gogInstallerIn(url) != nil
-}
-
-// The game ships no Mac icon to borrow (the built app gets one from the game's executable).
-func useGameIcon(_ dir: URL?) {}
-
-func sha256(of url: URL) -> String? {
-    guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
-    defer { try? h.close() }
-    var hasher = SHA256()
-    while let chunk = try? h.read(upToCount: 1 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
-    return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-}
-
-// The game is the GOG Windows release: look in Heroic's default Games folder, then in the GOG folders of CrossOver
-// and Whisky bottles.
-func detectGame() -> URL? {
-    let fm = FileManager.default
-    let home = fm.homeDirectoryForCurrentUser
-    var candidates: [URL] = [
-        home.appendingPathComponent("Games/Heroic/\(gogFolder)"),
-        home.appendingPathComponent("Games/\(gogFolder)"),
-    ]
-    for bottles in ["Library/Application Support/CrossOver/Bottles", "Library/Containers/com.isaacmarovitz.Whisky/Bottles"] {
-        let root = home.appendingPathComponent(bottles)
-        for b in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] {
-            let driveC = root.appendingPathComponent(b).appendingPathComponent("drive_c")
-            candidates.append(driveC.appendingPathComponent("GOG Games/\(gogFolder)"))
-            for pf in ["Program Files (x86)", "Program Files"] {
-                candidates.append(driveC.appendingPathComponent("\(pf)/GOG Galaxy/Games/\(gogFolder)"))
+    static func detectGame() -> URL? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        var candidates: [URL] = [
+            home.appendingPathComponent("Games/Heroic/\(SH2Constants.gogFolder)"),
+            home.appendingPathComponent("Games/\(SH2Constants.gogFolder)"),
+        ]
+        for bottles in [
+            "Library/Application Support/CrossOver/Bottles",
+            "Library/Containers/com.isaacmarovitz.Whisky/Bottles",
+        ] {
+            let root = home.appendingPathComponent(bottles)
+            for bottle in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] {
+                let driveC = root.appendingPathComponent(bottle).appendingPathComponent("drive_c")
+                candidates.append(driveC.appendingPathComponent("GOG Games/\(SH2Constants.gogFolder)"))
+                for pf in ["Program Files (x86)", "Program Files"] {
+                    candidates.append(driveC.appendingPathComponent("\(pf)/GOG Galaxy/Games/\(SH2Constants.gogFolder)"))
+                }
             }
         }
-    }
-    if let found = candidates.first(where: isGameApp) { return found }
-    let downloads = home.appendingPathComponent("Downloads")
-    if let exe = gogInstallerIn(downloads) { return exe }
-    for entry in (try? fm.contentsOfDirectory(at: downloads, includingPropertiesForKeys: [.isDirectoryKey])) ?? [] {
-        if let exe = gogInstallerIn(entry) { return exe }
-    }
-    return nil
-}
+        if let found = candidates.first(where: isGameFolder) { return found }
 
-// MARK: - Small view helpers
-
-// A read-only path field that shortens long paths in the middle instead of growing: its row's Browse… button
-// must stay visible (a long CrossOver path used to push it out of the window).
-func pathField(_ f: NSTextField) {
-    f.isEditable = false
-    f.lineBreakMode = .byTruncatingMiddle
-    f.cell?.lineBreakMode = .byTruncatingMiddle
-    f.cell?.usesSingleLineMode = true
-    f.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    f.setContentHuggingPriority(.defaultLow, for: .horizontal)
-}
-func setPath(_ f: NSTextField, _ p: String) { f.stringValue = p; f.toolTip = p }
-
-func label(_ text: String, bold: Bool = false, size: CGFloat = 12, wraps: Bool = true) -> NSTextField {
-    let l = wraps ? NSTextField(wrappingLabelWithString: text) : NSTextField(labelWithString: text)
-    l.font = bold ? .boldSystemFont(ofSize: size) : .systemFont(ofSize: size)
-    l.translatesAutoresizingMaskIntoConstraints = false
-    return l
-}
-
-func pin(_ v: NSView, in parent: NSView, _ make: (NSView) -> [NSLayoutConstraint]) {
-    v.translatesAutoresizingMaskIntoConstraints = false
-    parent.addSubview(v)
-    NSLayoutConstraint.activate(make(v))
-}
-
-final class HoverButton: NSButton {
-    var onHover: (() -> Void)?
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self))
-    }
-    override func mouseEntered(with event: NSEvent) { onHover?() }
-}
-
-// MARK: - Pages
-
-protocol WizardPage: AnyObject {
-    var view: NSView { get }
-    var headerTitle: String { get }
-    var headerSubtitle: String { get }
-    var isWelcome: Bool { get }
-    func willShow()
-    func canLeave() -> Bool
-}
-
-extension WizardPage {
-    var isWelcome: Bool { false }
-    func willShow() {}
-    func canLeave() -> Bool { true }
-}
-
-final class WelcomePage: WizardPage {
-    let view = NSView()
-    let headerTitle = ""
-    let headerSubtitle = ""
-    var isWelcome: Bool { true }
-    var onUninstall: (() -> Void)?
-
-    init(state: InstallState) {
-        view.wantsLayer = true
-        view.layer?.backgroundColor = NSColor.white.cgColor
-
-        // Optional banner (Contents/Resources/WelcomeImage.png).
-        let bannerImage = NSImage(contentsOf: state.resources.appendingPathComponent("WelcomeImage.png"))
-        let banner = NSImageView(image: bannerImage ?? NSImage())
-        banner.imageScaling = .scaleAxesIndependently
-        pin(banner, in: view) { [$0.leadingAnchor.constraint(equalTo: self.view.leadingAnchor),
-                                 $0.topAnchor.constraint(equalTo: self.view.topAnchor),
-                                 $0.bottomAnchor.constraint(equalTo: self.view.bottomAnchor),
-                                 $0.widthAnchor.constraint(equalToConstant: bannerImage == nil ? 0 : 164)] }
-
-        let title = label("Welcome to \(appName) Setup", bold: true, size: 16)
-        title.textColor = .black
-        let body = label("Setup builds a native Apple Silicon version of \(gameTitle) from your own copy of the game.\n\n" +
-                         "You need the Windows version of \(gameTitle) from GOG (installed with Heroic, CrossOver, or Whisky), " +
-                         "Apple's Command Line Tools (Setup will offer to install them) and an internet connection. " +
-                         "Building takes about 20 to 30 minutes and needs about 5 GB of temporary disk space.\n\n" +
-                         "Click Next to continue.")
-        body.textColor = .black
-        let uninstall = NSButton(title: "Uninstall \(appName)…", target: nil, action: nil)
-        uninstall.bezelStyle = .inline
-        uninstall.target = self
-        uninstall.action = #selector(uninstallClicked)
-
-        for (v, top) in [(title as NSView, 20.0), (body, 70.0)] {
-            pin(v, in: view) { [$0.leadingAnchor.constraint(equalTo: banner.trailingAnchor, constant: 18),
-                                $0.trailingAnchor.constraint(equalTo: self.view.trailingAnchor, constant: -18),
-                                $0.topAnchor.constraint(equalTo: self.view.topAnchor, constant: top)] }
+        let downloads = home.appendingPathComponent("Downloads")
+        if let exe = gogInstaller(in: downloads) { return exe }
+        for entry in (try? fm.contentsOfDirectory(at: downloads, includingPropertiesForKeys: [.isDirectoryKey])) ?? [] {
+            if let exe = gogInstaller(in: entry) { return exe }
         }
-        pin(uninstall, in: view) { [$0.leadingAnchor.constraint(equalTo: banner.trailingAnchor, constant: 18),
-                                    $0.bottomAnchor.constraint(equalTo: self.view.bottomAnchor, constant: -14)] }
+        return nil
     }
 
-    @objc func uninstallClicked() { onUninstall?() }
-}
-
-final class DirectoryPage: WizardPage {
-    let view = NSView()
-    let headerTitle = "Choose Install Location"
-    let headerSubtitle = "Choose the folder in which to install \(appName)."
-    let state: InstallState
-    let path = NSTextField()
-    let available = label("", wraps: false)
-
-    init(state: InstallState) {
-        self.state = state
-        let top = label("Setup will install \(appName) in the following folder. To install in a different folder, click Browse and select another folder. Click Next to continue.")
-        let box = NSBox()
-        box.title = "Destination Folder"
-        setPath(path, state.installDir.path)
-        pathField(path)
-        let browse = NSButton(title: "Browse…", target: nil, action: nil)
-        browse.target = self
-        browse.action = #selector(browseClicked)
-        let required = label("Space required: about 500 MB, plus about 5 GB while building", wraps: false)
-
-        pin(top, in: view) { [$0.leadingAnchor.constraint(equalTo: self.view.leadingAnchor, constant: 20),
-                              $0.trailingAnchor.constraint(equalTo: self.view.trailingAnchor, constant: -20),
-                              $0.topAnchor.constraint(equalTo: self.view.topAnchor, constant: 14)] }
-        pin(box, in: view) { [$0.leadingAnchor.constraint(equalTo: self.view.leadingAnchor, constant: 20),
-                              $0.trailingAnchor.constraint(equalTo: self.view.trailingAnchor, constant: -20),
-                              $0.topAnchor.constraint(equalTo: top.bottomAnchor, constant: 16),
-                              $0.heightAnchor.constraint(equalToConstant: 64)] }
-        let content = box.contentView!
-        pin(path, in: content) { [$0.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 10),
-                                  $0.centerYAnchor.constraint(equalTo: content.centerYAnchor)] }
-        pin(browse, in: content) { [$0.leadingAnchor.constraint(equalTo: self.path.trailingAnchor, constant: 8),
-                                    $0.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -10),
-                                    $0.centerYAnchor.constraint(equalTo: content.centerYAnchor)] }
-        pin(required, in: view) { [$0.leadingAnchor.constraint(equalTo: self.view.leadingAnchor, constant: 20),
-                                   $0.topAnchor.constraint(equalTo: box.bottomAnchor, constant: 16)] }
-        pin(available, in: view) { [$0.leadingAnchor.constraint(equalTo: self.view.leadingAnchor, constant: 20),
-                                    $0.topAnchor.constraint(equalTo: required.bottomAnchor, constant: 4)] }
-        updateAvailable()
-    }
-
-    func updateAvailable() {
-        let free = (try? state.installDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-            .volumeAvailableCapacityForImportantUsage ?? 0
-        available.stringValue = "Space available: \(formatSize(free))"
-    }
-
-    @objc func browseClicked() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.directoryURL = state.installDir
-        panel.message = "Choose the folder in which to install \(appName)."
-        if panel.runModal() == .OK, let url = panel.url {
-            state.installDir = url
-            setPath(path, url.path)
-            updateAvailable()
-        }
-    }
-}
-
-final class ComponentsPage: WizardPage {
-    let view = NSView()
-    let headerTitle = "Choose Components"
-    let headerSubtitle = "Choose which features of \(appName) you want to install."
-    let state: InstallState
-    let game = HoverButton(checkboxWithTitle: "\(gameTitle) (Required)", target: nil, action: nil)
-    let shortcut = HoverButton(checkboxWithTitle: "Desktop Shortcut", target: nil, action: nil)
-    let desc = label("Position your mouse over a component to see its description.", size: 11)
-
-    init(state: InstallState) {
-        self.state = state
-        let top = label("Check the components you want to install and uncheck the components you don't want to install. Click Next to continue.")
-        game.state = .on
-        game.isEnabled = false
-        shortcut.state = state.desktopShortcut ? .on : .off
-        shortcut.target = self
-        shortcut.action = #selector(changed)
-        game.onHover = { [weak self] in self?.desc.stringValue = "Builds the game from your copy of \(gameTitle) and installs it" }
-        shortcut.onHover = { [weak self] in self?.desc.stringValue = "Place a shortcut for the game onto the Desktop" }
-
-        let list = NSStackView(views: [game, shortcut])
-        list.orientation = .vertical
-        list.alignment = .leading
-        list.spacing = 8
-        let descBox = NSBox()
-        descBox.title = "Description"
-
-        pin(top, in: view) { [$0.leadingAnchor.constraint(equalTo: self.view.leadingAnchor, constant: 20),
-                              $0.trailingAnchor.constraint(equalTo: self.view.trailingAnchor, constant: -20),
-                              $0.topAnchor.constraint(equalTo: self.view.topAnchor, constant: 14)] }
-        let select = label("Select components to install:", wraps: false)
-        pin(select, in: view) { [$0.leadingAnchor.constraint(equalTo: self.view.leadingAnchor, constant: 20),
-                                 $0.topAnchor.constraint(equalTo: top.bottomAnchor, constant: 18)] }
-        pin(list, in: view) { [$0.leadingAnchor.constraint(equalTo: select.trailingAnchor, constant: 16),
-                               $0.topAnchor.constraint(equalTo: select.topAnchor)] }
-        pin(descBox, in: view) { [$0.leadingAnchor.constraint(equalTo: self.view.leadingAnchor, constant: 20),
-                                  $0.trailingAnchor.constraint(equalTo: self.view.trailingAnchor, constant: -20),
-                                  $0.topAnchor.constraint(equalTo: list.bottomAnchor, constant: 18),
-                                  $0.heightAnchor.constraint(equalToConstant: 60)] }
-        let content = descBox.contentView!
-        pin(desc, in: content) { [$0.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 8),
-                                  $0.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -8),
-                                  $0.topAnchor.constraint(equalTo: content.topAnchor, constant: 4)] }
-    }
-
-    @objc func changed(_ sender: NSButton) { state.desktopShortcut = shortcut.state == .on }
-}
-
-// Locates and verifies the user's copy of the game.
-final class GameFilesPage: WizardPage {
-    let view = NSView()
-    let headerTitle = "\(gameTitle) Game Files"
-    let headerSubtitle = "Setup needs your copy of the game to build \(appName)."
-    let state: InstallState
-    let path = NSTextField()
-
-    init(state: InstallState) {
-        self.state = state
-        let top = label("Choose your GOG \(gameTitle) folder (containing \(gameFolderMark)) or the GOG setup_silent_hill_2_*.exe installer. " +
-                        "Setup extracts/translates it on this Mac into a self-contained \(appName) app.")
-        let box = NSBox()
-        box.title = "Your copy of the game (folder or GOG setup_*.exe)"
-        pathField(path)
-        let browse = NSButton(title: "Browse…", target: nil, action: nil)
-        browse.target = self
-        browse.action = #selector(browseClicked)
-
-        pin(top, in: view) { [$0.leadingAnchor.constraint(equalTo: self.view.leadingAnchor, constant: 20),
-                              $0.trailingAnchor.constraint(equalTo: self.view.trailingAnchor, constant: -20),
-                              $0.topAnchor.constraint(equalTo: self.view.topAnchor, constant: 14)] }
-        pin(box, in: view) { [$0.leadingAnchor.constraint(equalTo: self.view.leadingAnchor, constant: 20),
-                              $0.trailingAnchor.constraint(equalTo: self.view.trailingAnchor, constant: -20),
-                              $0.topAnchor.constraint(equalTo: top.bottomAnchor, constant: 16),
-                              $0.heightAnchor.constraint(equalToConstant: 64)] }
-        let content = box.contentView!
-        pin(path, in: content) { [$0.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 10),
-                                  $0.centerYAnchor.constraint(equalTo: content.centerYAnchor)] }
-        pin(browse, in: content) { [$0.leadingAnchor.constraint(equalTo: self.path.trailingAnchor, constant: 8),
-                                    $0.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -10),
-                                    $0.centerYAnchor.constraint(equalTo: content.centerYAnchor)] }
-    }
-
-    func willShow() {
-        if state.gameApp == nil { state.gameApp = detectGame() }
-        setPath(path, state.gameApp?.path ?? "")
-        useGameIcon(state.gameApp)
-    }
-
-    func canLeave() -> Bool {
-        let alert = NSAlert()
-        guard let app = state.gameApp else {
-            alert.messageText = "Please choose your \(gameTitle) folder or GOG setup_*.exe installer."
-            alert.runModal()
-            return false
-        }
-        if isGameApp(app) {
-            guard let sha = sha256(of: gameExecutable(app)), let release = supportedReleases[sha] else {
-                alert.messageText = "This copy of the game is not supported."
-                alert.informativeText = "\(appName) is built for the supported GOG release of \(gameTitle) for Windows. " +
-                                        "Make sure the game is fully downloaded and updated, and has not been modified."
-                alert.runModal()
-                return false
+    static func validate(_ url: URL) throws {
+        if isGameFolder(url) {
+            guard let sha = sha256(of: executable(in: url)), SH2Constants.supportedReleases[sha] != nil else {
+                throw BuildError.message(
+                    "Unsupported game version. \(SH2Constants.appName) requires the GOG 1.0.10 release of \(SH2Constants.gameTitle) for Windows."
+                )
             }
-            state.release = release
-            return true
+            return
         }
-        if isGogInstaller(app) {
-            state.release = "GOG"
-            return true
+        if isGogInstaller(url) { return }
+        throw BuildError.message(
+            "\(SH2Constants.gameExeName) or a GOG setup_silent_hill_2_*.exe installer was not found at the selected path."
+        )
+    }
+
+    static func installedApps() -> [URL] {
+        let fm = FileManager.default
+        let dirs = [
+            URL(fileURLWithPath: "/Applications"),
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications"),
+        ]
+        return dirs
+            .map { $0.appendingPathComponent("\(SH2Constants.gameAppName).app") }
+            .filter { fm.fileExists(atPath: $0.path) }
+    }
+}
+
+// MARK: - Build & Install Engine
+
+enum BuildEngine {
+    struct Options {
+        var outputDir: URL
+        var selfContained: Bool
+        var bundleFSR4: Bool
+        var desktopShortcut: Bool
+        var cleanBuildAfter: Bool
+    }
+
+    @discardableResult
+    static func runTool(_ tool: String, _ args: [String], quiet: Bool = false) throws -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: tool)
+        p.arguments = args
+        if quiet {
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
         }
-        alert.messageText = "\(gameExeName) or a GOG setup_silent_hill_2_*.exe installer was not found at the selected path."
-        alert.runModal()
-        return false
+        try p.run()
+        p.waitUntilExit()
+        return p.terminationStatus
     }
 
-    @objc func browseClicked() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = true
-        panel.message = "Choose the extracted \(gameTitle) folder or the GOG setup_silent_hill_2_*.exe installer."
-        panel.directoryURL = state.gameApp?.deletingLastPathComponent()
-        if panel.runModal() == .OK, let url = panel.url {
-            state.gameApp = url
-            setPath(path, url.path)
-            useGameIcon(url)
+    static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    static func runAsAdmin(_ shell: String) throws {
+        let escaped = shell
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        if try runTool("/usr/bin/osascript", ["-e", "do shell script \"\(escaped)\" with administrator privileges"]) != 0 {
+            throw BuildError.message("Installation was cancelled or administrator privileges were not granted.")
         }
     }
-}
 
-final class InstallPage: WizardPage {
-    let view = NSView()
-    var headerTitle = "Installing"
-    var headerSubtitle = "Please wait while \(appName) is being built and installed."
-    let status = label("", wraps: false)
-    let progress = NSProgressIndicator()
-    let details = NSTextView()
-
-    init() {
-        progress.isIndeterminate = false
-        progress.minValue = 0
-        progress.maxValue = 1
-        status.lineBreakMode = .byTruncatingMiddle
-        // long build-output lines are truncated, never widen the window
-        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        status.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
-        details.isEditable = false
-        details.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
-        details.autoresizingMask = [.width]
-        scroll.documentView = details
-
-        pin(status, in: view) { [$0.leadingAnchor.constraint(equalTo: self.view.leadingAnchor, constant: 20),
-                                 $0.trailingAnchor.constraint(equalTo: self.view.trailingAnchor, constant: -20),
-                                 $0.topAnchor.constraint(equalTo: self.view.topAnchor, constant: 14)] }
-        pin(progress, in: view) { [$0.leadingAnchor.constraint(equalTo: self.view.leadingAnchor, constant: 20),
-                                   $0.trailingAnchor.constraint(equalTo: self.view.trailingAnchor, constant: -20),
-                                   $0.topAnchor.constraint(equalTo: self.status.bottomAnchor, constant: 8)] }
-        pin(scroll, in: view) { [$0.leadingAnchor.constraint(equalTo: self.view.leadingAnchor, constant: 20),
-                                 $0.trailingAnchor.constraint(equalTo: self.view.trailingAnchor, constant: -20),
-                                 $0.topAnchor.constraint(equalTo: self.progress.bottomAnchor, constant: 10),
-                                 $0.bottomAnchor.constraint(equalTo: self.view.bottomAnchor, constant: -10)] }
-    }
-
-    func log(_ line: String) {
-        status.stringValue = line
-        details.textStorage?.append(NSAttributedString(string: line + "\n", attributes: [.font: details.font!, .foregroundColor: NSColor.textColor]))
-        details.scrollToEndOfDocument(nil)
-    }
-}
-
-// MARK: - Installation
-
-enum InstallError: LocalizedError {
-    case failed(String)
-    var errorDescription: String? { if case .failed(let s) = self { return s }; return nil }
-}
-
-@discardableResult
-func runTool(_ tool: String, _ args: [String], quiet: Bool = false) throws -> Int32 {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: tool)
-    p.arguments = args
-    if quiet { p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice }
-    try p.run()
-    p.waitUntilExit()
-    return p.terminationStatus
-}
-
-func runAsAdmin(_ shell: String) throws {
-    let escaped = shell.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-    if try runTool("/usr/bin/osascript", ["-e", "do shell script \"\(escaped)\" with administrator privileges"]) != 0 {
-        throw InstallError.failed("The installation was cancelled or the administrator password was not accepted.")
-    }
-}
-
-func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-
-final class Installation {
-    let state: InstallState
-    let page: InstallPage
-
-    init(state: InstallState, page: InstallPage) {
-        self.state = state
-        self.page = page
-    }
-
-    private func ui(_ f: @escaping () -> Void) { DispatchQueue.main.async(execute: f) }
-    private func log(_ s: String) { ui { self.page.log(s) } }
-    private func setProgress(_ v: Double) { ui { self.page.progress.doubleValue = v } }
-
-    // Apple's Command Line Tools provide the compiler, make, ar and Python.
-    private func requireCommandLineTools() throws {
+    static func requireCommandLineTools() throws {
         let ok = (try? runTool("/usr/bin/xcrun", ["--find", "clang"], quiet: true)) == 0 &&
                  (try? runTool("/usr/bin/xcrun", ["--find", "python3"], quiet: true)) == 0
         if ok { return }
         _ = try? runTool("/usr/bin/xcode-select", ["--install"], quiet: true)
-        throw InstallError.failed("Apple's Command Line Tools are required. Install them from the window macOS just opened, then run Setup again.")
+        throw BuildError.message(
+            "Apple's Command Line Tools are required. Install them from the prompt macOS just opened, then try again."
+        )
     }
 
-    // Runs scripts/build.sh, streaming its output; "==> [n/6]" lines drive the progress bar.
-    private func build(in source: URL, game: URL) throws {
+    static func build(
+        gameSource: URL,
+        options: Options,
+        onStatus: @escaping (String) -> Void,
+        onProgress: @escaping (Double) -> Void,
+        onLog: @escaping (String) -> Void,
+        registerProcess: @escaping (Process) -> Void
+    ) throws -> URL {
+        let fm = FileManager.default
+        guard let sourceDir = Bundle.main.resourceURL?.appendingPathComponent("source"),
+              fm.fileExists(atPath: sourceDir.path) else {
+            throw BuildError.message("Bundled project source was not found inside this installer.")
+        }
+
+        onStatus("Verifying game files…")
+        onProgress(0.02)
+        try GameLocator.validate(gameSource)
+
+        onStatus("Checking Command Line Tools…")
+        try requireCommandLineTools()
+
+        let work = SH2Constants.workDir
+        let stagedSource = work.appendingPathComponent("source")
+        onLog("Preparing workspace at \(work.path)\n")
+        if fm.fileExists(atPath: stagedSource.path) {
+            try fm.removeItem(at: stagedSource)
+        }
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        try fm.copyItem(at: sourceDir, to: stagedSource)
+        onProgress(0.05)
+
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
-        p.arguments = [source.appendingPathComponent("scripts/build.sh").path, game.path]
-        p.currentDirectoryURL = source
+        p.arguments = [stagedSource.appendingPathComponent("scripts/build.sh").path, gameSource.path]
+        p.currentDirectoryURL = stagedSource
         var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["SH2_NO_INSTALL"] = "1"
+        env["SH2_SELF_CONTAINED"] = options.selfContained ? "1" : "0"
+        env["SH2_BUNDLE_FSR4"] = options.bundleFSR4 ? "1" : "0"
         p.environment = env
+
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
+        registerProcess(p)
+
         var buffer = Data()
-        let steps = 6.0
-        pipe.fileHandleForReading.readabilityHandler = { h in
-            let chunk = h.availableData
-            if chunk.isEmpty { return }
+        let totalSteps = 6.0
+        pipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else { return }
             buffer.append(chunk)
             while let nl = buffer.firstIndex(of: 0x0a) {
                 let line = String(decoding: buffer[..<nl], as: UTF8.self)
                 buffer.removeSubrange(...nl)
-                if line.hasPrefix("==> ["), let n = Double(line.dropFirst(5).prefix(while: { $0.isNumber })) {
-                    self.setProgress(0.05 + 0.85 * (n - 1) / steps)
+                if line.hasPrefix("==> [") {
+                    if let n = Double(line.dropFirst(5).prefix(while: { $0.isNumber })) {
+                        onProgress(0.05 + 0.85 * (n - 1.0) / totalSteps)
+                    }
+                    if let bracketEnd = line.firstIndex(of: "]") {
+                        let msg = line[line.index(after: bracketEnd)...].trimmingCharacters(in: .whitespaces)
+                        if !msg.isEmpty { onStatus(msg) }
+                    }
+                } else if line.hasPrefix("==> ") {
+                    onStatus(String(line.dropFirst(4)))
                 }
-                if !line.isEmpty { self.log(line) }
+                if !line.isEmpty { onLog(line + "\n") }
             }
         }
+
         try p.run()
         p.waitUntilExit()
         pipe.fileHandleForReading.readabilityHandler = nil
+        if !buffer.isEmpty {
+            let tail = String(decoding: buffer, as: UTF8.self)
+            if !tail.isEmpty { onLog(tail + "\n") }
+        }
+
         if p.terminationStatus != 0 {
-            throw InstallError.failed("Building \(appName) failed. The details are listed above.")
+            throw BuildError.message("Building \(SH2Constants.appName) failed. Expand Build Log for details.")
         }
-    }
 
-    func run() throws {
-        let fm = FileManager.default
-        guard let game = state.gameApp else { throw InstallError.failed("No game selected.") }
+        let builtApp = stagedSource.appendingPathComponent("build/\(SH2Constants.gameAppName).app")
+        let destApp = options.outputDir.appendingPathComponent("\(SH2Constants.gameAppName).app")
 
-        log("Checking for Apple's Command Line Tools")
-        try requireCommandLineTools()
-
-        // Fresh copy of the project source in the work folder.
-        let work = InstallState.workDir
-        let source = work.appendingPathComponent("source")
-        log("Output folder: \(work.path)")
-        if fm.fileExists(atPath: source.path) { try fm.removeItem(at: source) }
-        try fm.createDirectory(at: work, withIntermediateDirectories: true)
-        try fm.copyItem(at: state.sourceDir, to: source)
-        setProgress(0.05)
-
-        try build(in: source, game: game)
-
-        // Install the app.
-        let built = source.appendingPathComponent("build/\(gameAppName).app")
-        let app = state.installedApp
-        log("Output folder: \(state.installDir.path)")
+        onStatus("Installing \(SH2Constants.gameAppName).app…")
+        onProgress(0.92)
+        onLog("Installing to \(destApp.path)\n")
+        try? fm.createDirectory(at: options.outputDir, withIntermediateDirectories: true)
         do {
-            if fm.fileExists(atPath: app.path) { try fm.removeItem(at: app) }
-            try fm.copyItem(at: built, to: app)
+            if fm.fileExists(atPath: destApp.path) { try fm.removeItem(at: destApp) }
+            try fm.copyItem(at: builtApp, to: destApp)
         } catch {
-            log("Copying \(gameAppName).app as administrator…")
-            try runAsAdmin("rm -rf \(q(app.path)) && ditto \(q(built.path)) \(q(app.path))")
+            onLog("Requesting administrator privileges to install into \(options.outputDir.path)…\n")
+            try runAsAdmin("rm -rf \(shellQuote(destApp.path)) && ditto \(shellQuote(builtApp.path)) \(shellQuote(destApp.path))")
         }
-        _ = try? runTool("/usr/bin/xattr", ["-dr", "com.apple.quarantine", app.path], quiet: true)
+        _ = try? runTool("/usr/bin/xattr", ["-dr", "com.apple.quarantine", destApp.path], quiet: true)
 
-        // Tell the app where the game is, so it does not have to ask.
-        let config = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/sh2-recomp")
-        try? fm.createDirectory(at: config, withIntermediateDirectories: true)
-        try? (game.path + "\n").write(to: config.appendingPathComponent("game-dir.txt"), atomically: true, encoding: .utf8)
+        if !options.selfContained {
+            try? fm.createDirectory(at: SH2Constants.appSupportDir, withIntermediateDirectories: true)
+            try? (gameSource.path + "\n").write(
+                to: SH2Constants.appSupportDir.appendingPathComponent("game-dir.txt"),
+                atomically: true,
+                encoding: .utf8
+            )
+        }
 
-        if state.desktopShortcut {
-            let alias = fm.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/\(gameAppName)")
-            log("Create shortcut: \(alias.path)")
+        if options.desktopShortcut {
+            let alias = fm.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/\(SH2Constants.gameAppName)")
             try? fm.removeItem(at: alias)
-            if let bookmark = try? app.bookmarkData(options: .suitableForBookmarkFile, includingResourceValuesForKeys: nil, relativeTo: nil) {
+            if let bookmark = try? destApp.bookmarkData(
+                options: .suitableForBookmarkFile,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            ) {
                 try? URL.writeBookmarkData(bookmark, to: alias)
             }
         }
 
-        // The translated code is only needed while building.
-        log("Removing temporary build files")
-        try? fm.removeItem(at: work)
-        log("Completed")
-        setProgress(1)
+        if options.cleanBuildAfter {
+            onStatus("Cleaning temporary build files…")
+            onProgress(0.97)
+            try? fm.removeItem(at: work)
+        }
+
+        onProgress(1.0)
+        return destApp
     }
 }
 
-// Removes the app, the desktop shortcut, and the build cache. Saved games and settings
-// (~/Library/Application Support/sh2-recomp) are kept.
-func uninstall(window: NSWindow) {
-    let fm = FileManager.default
-    let apps = ["/Applications", fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
-        .map { URL(fileURLWithPath: $0).appendingPathComponent("\(gameAppName).app") }
-        .filter { fm.fileExists(atPath: $0.path) }
+// MARK: - SwiftUI ViewModel & Interface
 
-    let alert = NSAlert()
-    if apps.isEmpty {
-        alert.messageText = "\(gameTitle) was not found in Applications."
-        alert.informativeText = "To remove it from another folder, drag it to the Trash."
-        alert.beginSheetModal(for: window)
-        return
+@MainActor
+final class InstallerViewModel: ObservableObject {
+    @Published var gameSource: URL?
+    @Published var outputDir: URL = URL(fileURLWithPath: "/Applications")
+    @Published var selfContained: Bool = true
+    @Published var bundleFSR4: Bool = true
+    @Published var desktopShortcut: Bool = false
+    @Published var cleanBuildAfter: Bool = true
+
+    @Published var isBuilding: Bool = false
+    @Published var progress: Double = 0
+    @Published var statusMessage: String = ""
+    @Published var errorMessage: String?
+    @Published var builtApp: URL?
+    @Published var logText: String = ""
+    @Published var showLog: Bool = false
+    @Published var hasInstalledApp: Bool = false
+
+    private var currentProcess: Process?
+    private var cancelled: Bool = false
+
+    init() {
+        self.gameSource = GameLocator.detectGame()
+        self.hasInstalledApp = !GameLocator.installedApps().isEmpty
     }
-    alert.messageText = "Remove \(gameTitle)?"
-    alert.informativeText = apps.map(\.path).joined(separator: "\n") +
-        "\n\nYour saved games and settings for \(gameTitle) are kept."
-    alert.addButton(withTitle: "Remove")
-    alert.addButton(withTitle: "Cancel")
-    alert.alertStyle = .warning
-    alert.beginSheetModal(for: window) { response in
-        guard response == .alertFirstButtonReturn else { return }
-        for app in apps {
-            if (try? fm.removeItem(at: app)) == nil {
-                try? runAsAdmin("rm -rf \(q(app.path))")
+
+    func pickGameSource() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose \(SH2Constants.gameTitle) Folder or GOG setup_*.exe"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = gameSource?.deletingLastPathComponent()
+        if panel.runModal() == .OK, let url = panel.url {
+            gameSource = url
+            errorMessage = nil
+        }
+    }
+
+    func pickOutputDir() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Destination Folder for \(SH2Constants.gameAppName).app"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = outputDir
+        if panel.runModal() == .OK, let url = panel.url {
+            outputDir = url
+        }
+    }
+
+    func startBuild() {
+        guard let source = gameSource else { return }
+
+        isBuilding = true
+        cancelled = false
+        progress = 0
+        statusMessage = "Starting…"
+        errorMessage = nil
+        builtApp = nil
+        logText = ""
+        showLog = true
+
+        let options = BuildEngine.Options(
+            outputDir: outputDir,
+            selfContained: selfContained,
+            bundleFSR4: bundleFSR4,
+            desktopShortcut: desktopShortcut,
+            cleanBuildAfter: cleanBuildAfter
+        )
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            do {
+                let appURL = try BuildEngine.build(
+                    gameSource: source,
+                    options: options,
+                    onStatus: { msg in
+                        DispatchQueue.main.async { self.statusMessage = msg }
+                    },
+                    onProgress: { val in
+                        DispatchQueue.main.async { self.progress = val }
+                    },
+                    onLog: { chunk in
+                        DispatchQueue.main.async { self.logText += chunk }
+                    },
+                    registerProcess: { proc in
+                        DispatchQueue.main.async { self.currentProcess = proc }
+                    }
+                )
+                DispatchQueue.main.async {
+                    self.isBuilding = false
+                    self.currentProcess = nil
+                    self.builtApp = appURL
+                    self.hasInstalledApp = true
+                    self.statusMessage = "\(SH2Constants.gameAppName).app built successfully!"
+                }
+            } catch {
+                let wasCancelled = DispatchQueue.main.sync { self.cancelled }
+                DispatchQueue.main.async {
+                    self.isBuilding = false
+                    self.currentProcess = nil
+                    if wasCancelled {
+                        self.statusMessage = "Build cancelled."
+                    } else {
+                        self.errorMessage = error.localizedDescription
+                    }
+                }
             }
         }
-        try? fm.removeItem(at: fm.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/\(gameAppName)"))
-        try? fm.removeItem(at: InstallState.workDir)
-        let done = NSAlert()
-        done.messageText = "\(gameTitle) was successfully removed from your computer."
-        done.beginSheetModal(for: window) { _ in NSApp.terminate(nil) }
-    }
-}
-
-// MARK: - Wizard window
-
-final class Wizard: NSObject, NSWindowDelegate {
-    let state = InstallState()
-    let window: NSWindow
-    let header = NSView()
-    let headerTitle = label("", bold: true, size: 13, wraps: false)
-    let headerSubtitle = label("", wraps: false)
-    let pageArea = NSView()
-    let headerLine = NSBox()
-    let back = NSButton(title: "< Back", target: nil, action: nil)
-    let next = NSButton(title: "Next >", target: nil, action: nil)
-    let cancel = NSButton(title: "Cancel", target: nil, action: nil)
-
-    static weak var current: Wizard?
-    let headerIcon = NSImageView()
-    var pages: [WizardPage] = []
-    var index = 0
-    let installPage = InstallPage()
-    var installing = false
-    var finished = false
-
-    override init() {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 400),
-                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        super.init()
-        Wizard.current = self
-        window.title = setupTitle
-        window.delegate = self
-
-        let welcome = WelcomePage(state: state)
-        welcome.onUninstall = { [unowned self] in uninstall(window: self.window) }
-        pages = [welcome, DirectoryPage(state: state), ComponentsPage(state: state), GameFilesPage(state: state), installPage]
-
-        let root = window.contentView!
-        // the window keeps its size whatever a page's labels contain (a long build line used to stretch it)
-        NSLayoutConstraint.activate([root.widthAnchor.constraint(equalToConstant: 520),
-                                     root.heightAnchor.constraint(equalToConstant: 400)])
-        header.wantsLayer = true
-        header.layer?.backgroundColor = NSColor.white.cgColor
-        headerTitle.textColor = .black
-        headerSubtitle.textColor = .black
-        let icon = headerIcon
-        icon.image = NSApp.applicationIconImage
-        pin(header, in: root) { [$0.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-                                 $0.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-                                 $0.topAnchor.constraint(equalTo: root.topAnchor),
-                                 $0.heightAnchor.constraint(equalToConstant: 58)] }
-        pin(headerTitle, in: header) { [$0.leadingAnchor.constraint(equalTo: self.header.leadingAnchor, constant: 16),
-                                        $0.topAnchor.constraint(equalTo: self.header.topAnchor, constant: 11)] }
-        pin(headerSubtitle, in: header) { [$0.leadingAnchor.constraint(equalTo: self.header.leadingAnchor, constant: 26),
-                                           $0.topAnchor.constraint(equalTo: self.headerTitle.bottomAnchor, constant: 4)] }
-        pin(icon, in: header) { [$0.trailingAnchor.constraint(equalTo: self.header.trailingAnchor, constant: -10),
-                                 $0.centerYAnchor.constraint(equalTo: self.header.centerYAnchor),
-                                 $0.widthAnchor.constraint(equalToConstant: 44), $0.heightAnchor.constraint(equalToConstant: 44)] }
-        headerLine.boxType = .separator
-        pin(headerLine, in: root) { [$0.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-                                     $0.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-                                     $0.topAnchor.constraint(equalTo: self.header.bottomAnchor)] }
-
-        let footerLine = NSBox()
-        footerLine.boxType = .separator
-        let brand = label(setupTitle, size: 10, wraps: false)
-        brand.textColor = .tertiaryLabelColor
-        for b in [back, next, cancel] { b.bezelStyle = .rounded; b.target = self }
-        back.action = #selector(goBack)
-        next.action = #selector(goNext)
-        cancel.action = #selector(cancelClicked)
-        next.keyEquivalent = "\r"
-        pin(cancel, in: root) { [$0.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
-                                 $0.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -10),
-                                 $0.widthAnchor.constraint(greaterThanOrEqualToConstant: 80)] }
-        pin(next, in: root) { [$0.trailingAnchor.constraint(equalTo: self.cancel.leadingAnchor, constant: -12),
-                               $0.centerYAnchor.constraint(equalTo: self.cancel.centerYAnchor),
-                               $0.widthAnchor.constraint(greaterThanOrEqualToConstant: 80)] }
-        pin(back, in: root) { [$0.trailingAnchor.constraint(equalTo: self.next.leadingAnchor),
-                               $0.centerYAnchor.constraint(equalTo: self.cancel.centerYAnchor),
-                               $0.widthAnchor.constraint(greaterThanOrEqualToConstant: 80)] }
-        pin(brand, in: root) { [$0.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 8),
-                                $0.bottomAnchor.constraint(equalTo: self.cancel.topAnchor, constant: -4)] }
-        pin(footerLine, in: root) { [$0.leadingAnchor.constraint(equalTo: brand.trailingAnchor, constant: 6),
-                                     $0.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-                                     $0.centerYAnchor.constraint(equalTo: brand.centerYAnchor)] }
-
-        pin(pageArea, in: root) { [$0.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-                                   $0.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-                                   $0.topAnchor.constraint(equalTo: root.topAnchor),
-                                   $0.bottomAnchor.constraint(equalTo: footerLine.topAnchor, constant: -1)] }
-        showPage()
-        window.center()
     }
 
-    func showPage() {
-        let page = pages[index]
-        pageArea.subviews.forEach { $0.removeFromSuperview() }
-        let welcome = page.isWelcome
-        header.isHidden = welcome
-        headerLine.isHidden = welcome
-        headerTitle.stringValue = page.headerTitle
-        headerSubtitle.stringValue = page.headerSubtitle
-        page.willShow()
-        pin(page.view, in: pageArea) { [$0.leadingAnchor.constraint(equalTo: self.pageArea.leadingAnchor),
-                                        $0.trailingAnchor.constraint(equalTo: self.pageArea.trailingAnchor),
-                                        $0.topAnchor.constraint(equalTo: self.pageArea.topAnchor, constant: welcome ? 0 : 59),
-                                        $0.bottomAnchor.constraint(equalTo: self.pageArea.bottomAnchor)] }
-        back.isHidden = index == 0 || page === installPage
-        next.title = index + 1 < pages.count && pages[index + 1] === installPage ? "Install" : "Next >"
-        next.isEnabled = true
-        if page === installPage { next.isEnabled = false; cancel.isEnabled = false }
+    func cancelBuild() {
+        cancelled = true
+        currentProcess?.terminate()
     }
 
-    @objc func goBack() {
-        guard index > 0 else { return }
-        index -= 1
-        showPage()
-    }
+    func uninstallExisting() {
+        let apps = GameLocator.installedApps()
+        guard !apps.isEmpty, let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
 
-    @objc func goNext() {
-        if finished { window.close(); return }
-        guard pages[index].canLeave(), index + 1 < pages.count else { return }
-        index += 1
-        showPage()
-        if pages[index] === installPage { startInstall() }
-    }
-
-    func startInstall() {
-        installing = true
-        let job = Installation(state: state, page: installPage)
-        DispatchQueue.global(qos: .userInitiated).async {
-            var failure: Error?
-            do { try job.run() } catch { failure = error }
-            DispatchQueue.main.async { self.installFinished(failure) }
-        }
-    }
-
-    func installFinished(_ error: Error?) {
-        installing = false
-        finished = true
-        if let error = error {
-            installPage.log("Error: \(error.localizedDescription)")
-            installPage.headerTitle = "Installation Aborted"
-            installPage.headerSubtitle = "Setup was not completed successfully."
-        } else {
-            installPage.headerTitle = "Installation Complete"
-            installPage.headerSubtitle = "Setup was completed successfully."
-        }
-        headerTitle.stringValue = installPage.headerTitle
-        headerSubtitle.stringValue = installPage.headerSubtitle
-        next.title = "Close"
-        next.isEnabled = true
-        cancel.isEnabled = false
-        if error == nil {
-            let play = NSButton(checkboxWithTitle: "Run \(gameTitle)", target: nil, action: nil)
-            play.state = .on
-            pin(play, in: window.contentView!) { [$0.leadingAnchor.constraint(equalTo: self.window.contentView!.leadingAnchor, constant: 20),
-                                                  $0.centerYAnchor.constraint(equalTo: self.cancel.centerYAnchor)] }
-            playCheckbox = play
-        }
-    }
-    var playCheckbox: NSButton?
-
-    @objc func cancelClicked() { window.performClose(nil) }
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if installing { return false }
-        if finished { return true }
         let alert = NSAlert()
-        alert.messageText = "Are you sure you want to quit \(appName) Setup?"
-        alert.addButton(withTitle: "Yes")
-        alert.addButton(withTitle: "No")
-        return alert.runModal() == .alertFirstButtonReturn
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        if finished, playCheckbox?.state == .on {
-            NSWorkspace.shared.openApplication(at: state.installedApp, configuration: NSWorkspace.OpenConfiguration())
+        alert.messageText = "Remove \(SH2Constants.gameTitle)?"
+        alert.informativeText = apps.map(\.path).joined(separator: "\n") +
+            "\n\nYour saved games and settings in ~/Library/Application Support/sh2-recomp are kept."
+        alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        alert.alertStyle = .warning
+        alert.beginSheetModal(for: window) { response in
+            guard response == .alertFirstButtonReturn else { return }
+            let fm = FileManager.default
+            for app in apps {
+                if (try? fm.removeItem(at: app)) == nil {
+                    try? BuildEngine.runAsAdmin("rm -rf \(BuildEngine.shellQuote(app.path))")
+                }
+            }
+            try? fm.removeItem(at: fm.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/\(SH2Constants.gameAppName)"))
+            try? fm.removeItem(at: SH2Constants.workDir)
+            self.hasInstalledApp = !GameLocator.installedApps().isEmpty
+            self.builtApp = nil
+            self.statusMessage = ""
         }
-        NSApp.terminate(nil)
     }
 }
+
+struct ContentView: View {
+    @StateObject private var model = InstallerViewModel()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    GameSourceRow(
+                        url: $model.gameSource,
+                        disabled: model.isBuilding,
+                        onChoose: { model.pickGameSource() }
+                    )
+                } header: {
+                    Text("Game Source")
+                }
+
+                Section {
+                    LabeledContent("Save App To") {
+                        HStack(spacing: 8) {
+                            Text(model.outputDir.path)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .foregroundStyle(.secondary)
+                            Button("Choose…") {
+                                model.pickOutputDir()
+                            }
+                            .disabled(model.isBuilding)
+                        }
+                    }
+
+                    Toggle(isOn: $model.selfContained) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Self-Contained App")
+                            Text("Bundle game assets inside SILENT HILL 2.app (~50 GB, no external folder needed)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: $model.bundleFSR4) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Bundle FSR 4 & Frame Generation")
+                            Text("Uses fsr4-native-macos on macOS 26+ with automatic MetalFX fallback on macOS 15+")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: $model.desktopShortcut) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Desktop Shortcut")
+                            Text("Create an alias to SILENT HILL 2.app on your Desktop")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: $model.cleanBuildAfter) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Clean Build Cache After Finish")
+                            Text("Removes temporary build files (~5 GB) once installation completes")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("Output & Packaging")
+                }
+                .disabled(model.isBuilding)
+
+                if !model.logText.isEmpty || model.isBuilding {
+                    Section {
+                        DisclosureGroup("Build Log", isExpanded: $model.showLog) {
+                            ScrollViewReader { proxy in
+                                ScrollView {
+                                    Text(model.logText)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                        .id("logBottom")
+                                }
+                                .frame(height: 150)
+                                .onChange(of: model.logText) { _, _ in
+                                    proxy.scrollTo("logBottom", anchor: .bottom)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+
+            Divider()
+
+            VStack(spacing: 10) {
+                if let err = model.errorMessage {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                        Text(err)
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
+                        Spacer()
+                    }
+                } else if let built = model.builtApp {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Text(model.statusMessage)
+                            .font(.callout.weight(.medium))
+                        Spacer()
+                        Button("Reveal in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([built])
+                        }
+                        Button("Launch") {
+                            NSWorkspace.shared.openApplication(at: built, configuration: NSWorkspace.OpenConfiguration())
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    if model.isBuilding {
+                        ProgressView(value: model.progress)
+                            .frame(width: 140)
+                        Text(model.statusMessage)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Button("Cancel", role: .cancel) {
+                            model.cancelBuild()
+                        }
+                    } else {
+                        if model.hasInstalledApp {
+                            Button("Uninstall…", role: .destructive) {
+                                model.uninstallExisting()
+                            }
+                        } else {
+                            Text("Requires Apple Command Line Tools (~20 min build)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Build Mac App") {
+                            model.startBuild()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .disabled(model.gameSource == nil)
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .background(.bar)
+        }
+    }
+}
+
+struct GameSourceRow: View {
+    @Binding var url: URL?
+    let disabled: Bool
+    let onChoose: () -> Void
+    @State private var isTargeted = false
+
+    var body: some View {
+        LabeledContent {
+            HStack(spacing: 8) {
+                if let url {
+                    Text(url.lastPathComponent)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(.primary)
+                        .help(url.path)
+                    Button {
+                        self.url = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(disabled)
+                } else {
+                    Text("Drop folder or setup_*.exe…")
+                        .foregroundStyle(.tertiary)
+                }
+                Button("Choose…", action: onChoose)
+                    .disabled(disabled)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(SH2Constants.gameTitle) (GOG 1.0.10)")
+                Text("Extracted game folder or GOG setup_silent_hill_2_*.exe")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(isTargeted ? Color.accentColor : Color.clear, lineWidth: 1.5)
+        )
+        .onDrop(of: [.fileURL], isTargeted: $isTargeted) { providers in
+            guard !disabled, let provider = providers.first else { return false }
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let data = item as? Data,
+                   let dropped = URL(dataRepresentation: data, relativeTo: nil) {
+                    DispatchQueue.main.async {
+                        self.url = dropped
+                    }
+                }
+            }
+            return true
+        }
+    }
+}
+
+// MARK: - App Entry
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var wizard: Wizard?
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        useGameIcon(detectGame())
-        wizard = Wizard()
-        wizard?.window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.setActivationPolicy(.regular)
-app.run()
+@main
+struct SH2CompilerApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+
+    var body: some Scene {
+        WindowGroup("\(SH2Constants.appName) — Mac App Compiler") {
+            ContentView()
+                .frame(minWidth: 560, idealWidth: 580, maxWidth: 680, minHeight: 440, idealHeight: 500)
+        }
+        .windowResizability(.contentSize)
+    }
+}

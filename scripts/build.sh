@@ -198,6 +198,7 @@ if [[ "${SH2_SELF_CONTAINED:-1}" == "1" ]]; then
     mkdir -p "$APP_OUT/Contents/Resources/game"
     cp -Rc "$GAME/." "$APP_OUT/Contents/Resources/game/" 2>/dev/null \
         || cp -R "$GAME/." "$APP_OUT/Contents/Resources/game/"
+    find "$APP_OUT/Contents/Resources/game" -type f -iname '*.exe' -delete
     rm -f "$HOME/Library/Application Support/sh2-recomp/game-dir.txt"
 fi
 codesign --force --deep --sign - "$APP_OUT" >/dev/null 2>&1 || true

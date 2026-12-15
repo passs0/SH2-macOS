@@ -66,6 +66,25 @@ func isGameApp(_ url: URL) -> Bool {
     FileManager.default.fileExists(atPath: gameExecutable(url).path)
 }
 
+func gogInstallerIn(_ url: URL) -> URL? {
+    let fm = FileManager.default
+    var isDir: ObjCBool = false
+    guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return nil }
+    if !isDir.boolValue {
+        let name = url.lastPathComponent.lowercased()
+        return name.hasPrefix("setup_silent_hill_2") && name.hasSuffix(".exe") && !name.contains("deluxe") ? url : nil
+    }
+    let items = (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []
+    return items.first {
+        let name = $0.lastPathComponent.lowercased()
+        return name.hasPrefix("setup_silent_hill_2") && name.hasSuffix(".exe") && !name.contains("deluxe")
+    }
+}
+
+func isGogInstaller(_ url: URL) -> Bool {
+    gogInstallerIn(url) != nil
+}
+
 // The game ships no Mac icon to borrow (the built app gets one from the game's executable).
 func useGameIcon(_ dir: URL?) {}
 
@@ -96,7 +115,13 @@ func detectGame() -> URL? {
             }
         }
     }
-    return candidates.first(where: isGameApp)
+    if let found = candidates.first(where: isGameApp) { return found }
+    let downloads = home.appendingPathComponent("Downloads")
+    if let exe = gogInstallerIn(downloads) { return exe }
+    for entry in (try? fm.contentsOfDirectory(at: downloads, includingPropertiesForKeys: [.isDirectoryKey])) ?? [] {
+        if let exe = gogInstallerIn(entry) { return exe }
+    }
+    return nil
 }
 
 // MARK: - Small view helpers
@@ -317,11 +342,10 @@ final class GameFilesPage: WizardPage {
 
     init(state: InstallState) {
         self.state = state
-        let top = label("Choose the game folder from your GOG installation of \(gameTitle) (the Windows version): the folder " +
-                        "that contains \(gameFolderMark). It is only read: Setup translates the game's code on this Mac, and " +
-                        "\(appName) loads the game data from this location. A copy found on this Mac is filled in; use Browse… to choose a different one.")
+        let top = label("Choose your GOG \(gameTitle) folder (containing \(gameFolderMark)) or the GOG setup_silent_hill_2_*.exe installer. " +
+                        "Setup extracts/translates it on this Mac into a self-contained \(appName) app.")
         let box = NSBox()
-        box.title = "Your copy of the game (the folder with \(gameFolderMark))"
+        box.title = "Your copy of the game (folder or GOG setup_*.exe)"
         pathField(path)
         let browse = NSButton(title: "Browse…", target: nil, action: nil)
         browse.target = self
@@ -350,27 +374,36 @@ final class GameFilesPage: WizardPage {
 
     func canLeave() -> Bool {
         let alert = NSAlert()
-        guard let app = state.gameApp, isGameApp(app) else {
-            alert.messageText = "\(gameExeName) was not found in the specified folder. Please choose your copy of \(gameTitle): the folder that contains \(gameFolderMark)."
+        guard let app = state.gameApp else {
+            alert.messageText = "Please choose your \(gameTitle) folder or GOG setup_*.exe installer."
             alert.runModal()
             return false
         }
-        guard let sha = sha256(of: gameExecutable(app)), let release = supportedReleases[sha] else {
-            alert.messageText = "This copy of the game is not supported."
-            alert.informativeText = "\(appName) is built for the supported GOG release of \(gameTitle) for Windows. " +
-                                    "Make sure the game is fully downloaded and updated, and has not been modified."
-            alert.runModal()
-            return false
+        if isGameApp(app) {
+            guard let sha = sha256(of: gameExecutable(app)), let release = supportedReleases[sha] else {
+                alert.messageText = "This copy of the game is not supported."
+                alert.informativeText = "\(appName) is built for the supported GOG release of \(gameTitle) for Windows. " +
+                                        "Make sure the game is fully downloaded and updated, and has not been modified."
+                alert.runModal()
+                return false
+            }
+            state.release = release
+            return true
         }
-        state.release = release
-        return true
+        if isGogInstaller(app) {
+            state.release = "GOG"
+            return true
+        }
+        alert.messageText = "\(gameExeName) or a GOG setup_silent_hill_2_*.exe installer was not found at the selected path."
+        alert.runModal()
+        return false
     }
 
     @objc func browseClicked() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.message = "Choose the game folder: the one that contains \(gameFolderMark)."
+        panel.canChooseFiles = true
+        panel.message = "Choose the extracted \(gameTitle) folder or the GOG setup_silent_hill_2_*.exe installer."
         panel.directoryURL = state.gameApp?.deletingLastPathComponent()
         if panel.runModal() == .OK, let url = panel.url {
             state.gameApp = url

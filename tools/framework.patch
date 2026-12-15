@@ -1,8 +1,15 @@
 diff --git a/runtime/boot.c b/runtime/boot.c
-index fb3de50..594779b 100644
+index fb3de50..56ec2c9 100644
 --- a/runtime/boot.c
 +++ b/runtime/boot.c
-@@ -26,7 +26,12 @@ static int is_game_dir(const char *d) {
+@@ -1,5 +1,6 @@
+ #include <crt_externs.h>
+ #include <mach-o/dyld.h>
++#include <pthread/qos.h>
+ #include <spawn.h>
+ // Entry point: load the recompiled game image and run the game's CRT entry point. Game-specific names come from
+ // rt_game (game.h).
+@@ -26,7 +27,12 @@ static int is_game_dir(const char *d) {
      char p[PATH_MAX];
      if (!d || !*d) return 0;
      snprintf(p, sizeof p, "%s/%s", d, rt_game.exe);
@@ -16,7 +23,7 @@ index fb3de50..594779b 100644
  }
  static void config_path(char *out, size_t n) {
      snprintf(out, n, "%s/Library/Application Support/%s/game-dir.txt", home_dir(), rt_game.data_name);
-@@ -121,6 +126,10 @@ static void pgo_output(void) {
+@@ -121,6 +127,10 @@ static void pgo_output(void) {
  // rt_game.exe_sha256: the image has to be the build the port was made from. 1 when it is (or nothing is declared).
  static int image_checked(const char *path) {
      if (!rt_game.exe_sha256) return 1;
@@ -27,6 +34,106 @@ index fb3de50..594779b 100644
      char hex[2 * CC_SHA256_DIGEST_LENGTH + 1] = "unreadable";
      FILE *f = fopen(path, "rb");
      if (f) {
+@@ -223,6 +233,7 @@ int main(int argc, char **argv) {
+     CPU *c = cpu_new(8u << 20);
+     rt_set_cur(c);
+     rt_log("[boot] image at 0x%llx, entry 0x%llx, %d functions\n", (unsigned long long)gimage_base, (unsigned long long)gentry, ngfuncs);
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+     uint64_t r = guest_call(c, gentry, 0, NULL);
+     rt_log("[boot] entry returned %llu\n", (unsigned long long)r);
+     return 0;
+diff --git a/runtime/cocoa.m b/runtime/cocoa.m
+index 5913852..498f8a0 100644
+--- a/runtime/cocoa.m
++++ b/runtime/cocoa.m
+@@ -372,9 +372,13 @@ void cocoa_frame_insets(int titled, int resizable, int *l, int *t, int *r, int *
+ void rt_input_pump_mark(void);   // rawinput.c
+ void cocoa_pump(int wait_ms) {
+     if (![NSThread isMainThread]) return;
++    static int pumping;
++    if (pumping) return;
++    pumping = 1;
+     rt_input_pump_mark();
+     if (!g_active) {   // no app yet: still run the main queue (window creation from another thread waits on it)
+         CFRunLoopRunInMode(kCFRunLoopDefaultMode, wait_ms > 0 ? wait_ms / 1000.0 : 0, true);
++        pumping = 0;
+         return;
+     }
+     @autoreleasepool {
+@@ -386,6 +390,7 @@ void cocoa_pump(int wait_ms) {
+         }
+         [NSApp updateWindows];
+     }
++    pumping = 0;
+ }
+ 
+ // ---------------- cursor ----------------
+diff --git a/runtime/cpu.h b/runtime/cpu.h
+index a0c04e6..6dfe9c9 100644
+--- a/runtime/cpu.h
++++ b/runtime/cpu.h
+@@ -50,6 +50,24 @@ typedef union { uint64_t q[1]; int64_t l[1]; uint32_t u[2]; int32_t i[2]; uint16
+ typedef void (*gfn)(CPU *);
+ #define C (*c)
+ 
++static inline uint64_t cpu_rdtsc(void) {
++#if defined(__aarch64__)
++    // Apple Silicon CNTVCT_EL0 runs at 24 MHz (~41.67 ns/tick) vs ~3.0 GHz x86 TSC.
++    // Scaling by 125x prevents cycle-budget spin loops (e.g. UE5 FScheduler::BusyWaitInternal)
++    // from burning 125x too long across worker cores.
++    return __builtin_readcyclecounter() * 125ull;
++#else
++    return __builtin_readcyclecounter();
++#endif
++}
++static inline void cpu_pause(void) {
++#if defined(__aarch64__)
++    __asm__ __volatile__("isb" ::: "memory");
++#else
++    __builtin_ia32_pause();
++#endif
++}
++
+ // ---- memory (unaligned-safe) ----
+ // x86 is TSO: a thread's stores become visible in program order, and loads are not reordered with
+ // other loads. ARM is weaker, so lock-free guest code (job queues publishing data, then a flag) breaks
+@@ -89,6 +107,14 @@ static inline __attribute__((always_inline)) uint8_t  rd8(uint64_t a)  { return
+ static inline __attribute__((always_inline)) uint16_t rd16(uint64_t a) { return rd_16(a); }
+ static inline __attribute__((always_inline)) uint32_t rd32(uint64_t a) { return rd_32(a); }
+ static inline __attribute__((always_inline)) uint64_t rd64(uint64_t a) { return rd_64(a); }
++#ifdef RT_RELAX_FP
++static inline __attribute__((always_inline)) float    rdf(uint64_t a)  { float v; memcpy(&v, (void *)(uintptr_t)a, 4); return v; }
++static inline __attribute__((always_inline)) double   rdd(uint64_t a)  { double v; memcpy(&v, (void *)(uintptr_t)a, 8); return v; }
++static inline __attribute__((always_inline)) XMM      rdx(uint64_t a)  { XMM v; memcpy(&v, (void *)(uintptr_t)a, 16); return v; }
++static inline __attribute__((always_inline)) void wrf(uint64_t a, float v)     { memcpy((void *)(uintptr_t)a, &v, 4); }
++static inline __attribute__((always_inline)) void wrd(uint64_t a, double v)    { memcpy((void *)(uintptr_t)a, &v, 8); }
++static inline __attribute__((always_inline)) void wrx(uint64_t a, XMM v)       { memcpy((void *)(uintptr_t)a, &v, 16); }
++#else
+ #define RT_FLD(T, n) static inline __attribute__((always_inline)) T rdo_##n(uint64_t a) { \
+     if (__builtin_expect(!(a & (sizeof(T) - 1)), 1)) return __atomic_load_n((T *)(uintptr_t)a, RT_FP_LD_ORDER); \
+     T v; memcpy(&v, (void *)(uintptr_t)a, sizeof v); __atomic_thread_fence(RT_FP_LD_ORDER); return v; }
+@@ -105,16 +131,17 @@ static inline __attribute__((always_inline)) XMM      rdx(uint64_t a)  {
+     if (__builtin_expect(!(a & 7), 1)) { v.q[0] = __atomic_load_n((uint64_t *)(uintptr_t)a, RT_FP_LD_ORDER); v.q[1] = __atomic_load_n((uint64_t *)(uintptr_t)(a + 8), RT_FP_LD_ORDER); return v; }
+     memcpy(&v, (void *)(uintptr_t)a, 16); __atomic_thread_fence(RT_FP_LD_ORDER); return v;
+ }
+-static inline __attribute__((always_inline)) void wr8(uint64_t a, uint8_t v)   { wr_8(a, v); }
+-static inline __attribute__((always_inline)) void wr16(uint64_t a, uint16_t v) { wr_16(a, v); }
+-static inline __attribute__((always_inline)) void wr32(uint64_t a, uint32_t v) { wr_32(a, v); }
+-static inline __attribute__((always_inline)) void wr64(uint64_t a, uint64_t v) { wr_64(a, v); }
+ static inline __attribute__((always_inline)) void wrf(uint64_t a, float v)     { uint32_t u; memcpy(&u, &v, 4); wro_32(a, u); }
+ static inline __attribute__((always_inline)) void wrd(uint64_t a, double v)    { uint64_t u; memcpy(&u, &v, 8); wro_64(a, u); }
+ static inline __attribute__((always_inline)) void wrx(uint64_t a, XMM v)       {
+     if (__builtin_expect(!(a & 7), 1)) { __atomic_store_n((uint64_t *)(uintptr_t)a, v.q[0], RT_FP_ST_ORDER); __atomic_store_n((uint64_t *)(uintptr_t)(a + 8), v.q[1], RT_FP_ST_ORDER); return; }
+     __atomic_thread_fence(RT_FP_ST_ORDER); memcpy((void *)(uintptr_t)a, &v, 16);
+ }
++#endif
++static inline __attribute__((always_inline)) void wr8(uint64_t a, uint8_t v)   { wr_8(a, v); }
++static inline __attribute__((always_inline)) void wr16(uint64_t a, uint16_t v) { wr_16(a, v); }
++static inline __attribute__((always_inline)) void wr32(uint64_t a, uint32_t v) { wr_32(a, v); }
++static inline __attribute__((always_inline)) void wr64(uint64_t a, uint64_t v) { wr_64(a, v); }
+ #else
+ static inline __attribute__((always_inline)) uint8_t  rd8(uint64_t a)  { return *(volatile uint8_t *)(uintptr_t)a; }
+ static inline __attribute__((always_inline)) uint16_t rd16(uint64_t a) { uint16_t v; memcpy(&v, (void *)(uintptr_t)a, 2); return v; }
 diff --git a/runtime/gamepad.m b/runtime/gamepad.m
 index 56a8851..2cabb02 100644
 --- a/runtime/gamepad.m
@@ -40,6 +147,536 @@ index 56a8851..2cabb02 100644
      if (g.leftThumbstickButton.pressed) b |= XB_LTHUMB;
      if (g.rightThumbstickButton.pressed) b |= XB_RTHUMB;
      if (g.leftShoulder.pressed) b |= XB_LSHOULDER;
+diff --git a/runtime/handles.c b/runtime/handles.c
+index b6a1fcf..8008733 100644
+--- a/runtime/handles.c
++++ b/runtime/handles.c
+@@ -6,6 +6,9 @@
+ #include "rt.h"
+ #include "handles.h"
+ #include <pthread.h>
++#include <pthread/qos.h>
++#include <stdatomic.h>
++#include <os/os_sync_wait_on_address.h>
+ #include <time.h>
+ #include <errno.h>
+ #include <mach/mach_time.h>
+@@ -245,45 +248,96 @@ void I_kernel32_dll_ReleaseSemaphore(CPU *c) {
+     pthread_mutex_unlock(&hmu); RET(o != NULL);
+ }
+ 
+-// ---------------- SRW locks / condition variables / init-once (guest structs hold host pointers) ----------------
+-typedef struct { pthread_mutex_t m; pthread_cond_t c; int readers, writer; } SRW;
+-static SRW *srw_of(uint64_t p) {
+-    SRW *s = PTR(rd64(p));
+-    if (!s) {
+-        SRW *n = calloc(1, sizeof *n); pthread_mutex_init(&n->m, NULL); pthread_cond_init(&n->c, NULL);
+-        uint64_t z = 0;
+-        if (!__atomic_compare_exchange_n(P64(p), &z, G(n), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) free(n);
+-        s = PTR(rd64(p));
++// ---------------- SRW locks / condition variables / init-once ----------------
++// Inline 32-bit futex RWLock directly in the guest's 8-byte SRWLOCK: zero heap allocation, zero broadcast on uncontended unlock.
++enum { SRW_WRITER = 1u, SRW_WAITERS = 2u, SRW_READER_INC = 4u };
++static void srw_lock(uint64_t addr, int excl) {
++    _Atomic uint32_t *w = (_Atomic uint32_t *)P32(addr);
++    int on_main = pthread_main_np();
++    if (excl) {
++        uint32_t z = 0;
++        if (atomic_compare_exchange_strong_explicit(w, &z, SRW_WRITER, memory_order_acquire, memory_order_relaxed)) return;
++        for (int i = 0; i < 32; i++) {
++            uint32_t v = atomic_load_explicit(w, memory_order_relaxed);
++            if (!(v & ~SRW_WAITERS) && atomic_compare_exchange_weak_explicit(w, &v, SRW_WRITER | (v & SRW_WAITERS), memory_order_acquire, memory_order_relaxed)) return;
++            cpu_pause();
++        }
++        for (;;) {
++            uint32_t v = atomic_load_explicit(w, memory_order_relaxed);
++            if (!(v & ~SRW_WAITERS)) {
++                if (atomic_compare_exchange_weak_explicit(w, &v, SRW_WRITER | (v & SRW_WAITERS), memory_order_acquire, memory_order_relaxed)) return;
++                continue;
++            }
++            if (!(v & SRW_WAITERS)) {
++                if (!atomic_compare_exchange_weak_explicit(w, &v, v | SRW_WAITERS, memory_order_relaxed, memory_order_relaxed)) continue;
++                v |= SRW_WAITERS;
++            }
++            if (on_main) {
++                if (os_sync_wait_on_address_with_timeout((void *)w, v, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, 4000000ull) < 0 && errno == ETIMEDOUT)
++                    cocoa_pump(0);
++            } else {
++                os_sync_wait_on_address((void *)w, v, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE);
++            }
++        }
++    } else {
++        for (int i = 0; i < 32; i++) {
++            uint32_t v = atomic_load_explicit(w, memory_order_relaxed);
++            if (!(v & SRW_WRITER) && atomic_compare_exchange_weak_explicit(w, &v, v + SRW_READER_INC, memory_order_acquire, memory_order_relaxed)) return;
++            cpu_pause();
++        }
++        for (;;) {
++            uint32_t v = atomic_load_explicit(w, memory_order_relaxed);
++            if (!(v & SRW_WRITER)) {
++                if (atomic_compare_exchange_weak_explicit(w, &v, v + SRW_READER_INC, memory_order_acquire, memory_order_relaxed)) return;
++                continue;
++            }
++            if (!(v & SRW_WAITERS)) {
++                if (!atomic_compare_exchange_weak_explicit(w, &v, v | SRW_WAITERS, memory_order_relaxed, memory_order_relaxed)) continue;
++                v |= SRW_WAITERS;
++            }
++            if (on_main) {
++                if (os_sync_wait_on_address_with_timeout((void *)w, v, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, 4000000ull) < 0 && errno == ETIMEDOUT)
++                    cocoa_pump(0);
++            } else {
++                os_sync_wait_on_address((void *)w, v, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE);
++            }
++        }
+     }
+-    return s;
+ }
+-static void srw_lock(SRW *s, int excl) {
+-    pthread_mutex_lock(&s->m);
+-    if (excl) { while (s->writer || s->readers) pthread_cond_wait(&s->c, &s->m); s->writer = 1; }
+-    else { while (s->writer) pthread_cond_wait(&s->c, &s->m); s->readers++; }
+-    pthread_mutex_unlock(&s->m);
+-}
+-static int srw_try(SRW *s, int excl) {
+-    int ok;
+-    pthread_mutex_lock(&s->m);
+-    if (excl) { ok = !s->writer && !s->readers; if (ok) s->writer = 1; }
+-    else { ok = !s->writer; if (ok) s->readers++; }
+-    pthread_mutex_unlock(&s->m);
+-    return ok;
+-}
+-static void srw_unlock(SRW *s, int excl) {
+-    pthread_mutex_lock(&s->m);
+-    if (excl) s->writer = 0; else s->readers--;
+-    pthread_cond_broadcast(&s->c);
+-    pthread_mutex_unlock(&s->m);
++static int srw_try(uint64_t addr, int excl) {
++    _Atomic uint32_t *w = (_Atomic uint32_t *)P32(addr);
++    if (excl) {
++        uint32_t v = atomic_load_explicit(w, memory_order_relaxed);
++        if (v & ~SRW_WAITERS) return 0;
++        return atomic_compare_exchange_strong_explicit(w, &v, SRW_WRITER | (v & SRW_WAITERS), memory_order_acquire, memory_order_relaxed);
++    }
++    for (;;) {
++        uint32_t v = atomic_load_explicit(w, memory_order_relaxed);
++        if (v & SRW_WRITER) return 0;
++        if (atomic_compare_exchange_weak_explicit(w, &v, v + SRW_READER_INC, memory_order_acquire, memory_order_relaxed)) return 1;
++    }
++}
++static void srw_unlock(uint64_t addr, int excl) {
++    _Atomic uint32_t *w = (_Atomic uint32_t *)P32(addr);
++    if (excl) {
++        uint32_t old = atomic_exchange_explicit(w, 0, memory_order_release);
++        if (old & SRW_WAITERS) os_sync_wake_by_address_all((void *)w, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE);
++    } else {
++        uint32_t old = atomic_fetch_sub_explicit(w, SRW_READER_INC, memory_order_release);
++        if ((old & ~(SRW_WRITER | SRW_WAITERS)) == SRW_READER_INC && (old & SRW_WAITERS)) {
++            uint32_t exp = SRW_WAITERS;
++            atomic_compare_exchange_strong_explicit(w, &exp, 0, memory_order_relaxed, memory_order_relaxed);
++            os_sync_wake_by_address_all((void *)w, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE);
++        }
++    }
+ }
+ void I_kernel32_dll_InitializeSRWLock(CPU *c) { wr64(A0, 0); }
+-void I_kernel32_dll_AcquireSRWLockExclusive(CPU *c) { srw_lock(srw_of(A0), 1); }
+-void I_kernel32_dll_AcquireSRWLockShared(CPU *c) { srw_lock(srw_of(A0), 0); }
+-void I_kernel32_dll_ReleaseSRWLockExclusive(CPU *c) { srw_unlock(srw_of(A0), 1); }
+-void I_kernel32_dll_ReleaseSRWLockShared(CPU *c) { srw_unlock(srw_of(A0), 0); }
+-void I_kernel32_dll_TryAcquireSRWLockExclusive(CPU *c) { RET(srw_try(srw_of(A0), 1)); }
+-void I_kernel32_dll_TryAcquireSRWLockShared(CPU *c) { RET(srw_try(srw_of(A0), 0)); }
++void I_kernel32_dll_AcquireSRWLockExclusive(CPU *c) { srw_lock(A0, 1); }
++void I_kernel32_dll_AcquireSRWLockShared(CPU *c) { srw_lock(A0, 0); }
++void I_kernel32_dll_ReleaseSRWLockExclusive(CPU *c) { srw_unlock(A0, 1); }
++void I_kernel32_dll_ReleaseSRWLockShared(CPU *c) { srw_unlock(A0, 0); }
++void I_kernel32_dll_TryAcquireSRWLockExclusive(CPU *c) { RET(srw_try(A0, 1)); }
++void I_kernel32_dll_TryAcquireSRWLockShared(CPU *c) { RET(srw_try(A0, 0)); }
+ 
+ typedef struct { pthread_mutex_t m; pthread_cond_t c; uint64_t seq; } CV;
+ static CV *cv_of(uint64_t p) {
+@@ -297,33 +351,45 @@ static CV *cv_of(uint64_t p) {
+     return s;
+ }
+ void I_kernel32_dll_InitializeConditionVariable(CPU *c) { wr64(A0, 0); }
+-void I_kernel32_dll_WakeConditionVariable(CPU *c) { CV *v = cv_of(A0); pthread_mutex_lock(&v->m); v->seq++; pthread_cond_signal(&v->c); pthread_mutex_unlock(&v->m); }
+-void I_kernel32_dll_WakeAllConditionVariable(CPU *c) { CV *v = cv_of(A0); pthread_mutex_lock(&v->m); v->seq++; pthread_cond_broadcast(&v->c); pthread_mutex_unlock(&v->m); }
++void I_kernel32_dll_WakeConditionVariable(CPU *c) { if (!__atomic_load_n(P64(A0), __ATOMIC_ACQUIRE)) return; CV *v = cv_of(A0); pthread_mutex_lock(&v->m); v->seq++; pthread_cond_signal(&v->c); pthread_mutex_unlock(&v->m); }
++void I_kernel32_dll_WakeAllConditionVariable(CPU *c) { if (!__atomic_load_n(P64(A0), __ATOMIC_ACQUIRE)) return; CV *v = cv_of(A0); pthread_mutex_lock(&v->m); v->seq++; pthread_cond_broadcast(&v->c); pthread_mutex_unlock(&v->m); }
+ // release the lock, wait for a wake (or timeout), reacquire; lost wakeups are impossible because
+ // the waiter holds the condition's mutex before it releases the caller's lock
+ static int cv_sleep(CV *v, uint32_t ms, void (*unlock)(void *), void (*lock)(void *), void *lk) {
+     struct timespec ts; deadline(&ts, ms);
++    int on_main = pthread_main_np();
+     pthread_mutex_lock(&v->m);
+     uint64_t s0 = v->seq;
+     unlock(lk);
+     int timed_out = 0;
+     while (v->seq == s0 && !timed_out) {
+-        if (ms == 0xFFFFFFFFu) pthread_cond_wait(&v->c, &v->m);
+-        else if (pthread_cond_timedwait(&v->c, &v->m, &ts) == ETIMEDOUT) timed_out = 1;
++        if (on_main) {
++            struct timespec slice; deadline(&slice, 4);
++            if (ms != 0xFFFFFFFFu && (slice.tv_sec > ts.tv_sec || (slice.tv_sec == ts.tv_sec && slice.tv_nsec > ts.tv_nsec))) slice = ts;
++            int r = pthread_cond_timedwait(&v->c, &v->m, &slice);
++            if (r == ETIMEDOUT) {
++                if (ms != 0xFFFFFFFFu && past(&ts)) { timed_out = 1; break; }
++                pthread_mutex_unlock(&v->m);
++                cocoa_pump(0);
++                pthread_mutex_lock(&v->m);
++            }
++        } else {
++            if (ms == 0xFFFFFFFFu) pthread_cond_wait(&v->c, &v->m);
++            else if (pthread_cond_timedwait(&v->c, &v->m, &ts) == ETIMEDOUT) timed_out = 1;
++        }
+     }
+     pthread_mutex_unlock(&v->m);
+     lock(lk);
+     if (timed_out) { set_last_error(1460); return 0; }   // ERROR_TIMEOUT
+     return 1;
+ }
+-static void srw_unlock_x(void *s) { srw_unlock(s, 1); }
+-static void srw_lock_x(void *s) { srw_lock(s, 1); }
+-static void srw_unlock_s(void *s) { srw_unlock(s, 0); }
+-static void srw_lock_s(void *s) { srw_lock(s, 0); }
++static void srw_unlock_x(void *s) { srw_unlock((uint64_t)(uintptr_t)s, 1); }
++static void srw_lock_x(void *s) { srw_lock((uint64_t)(uintptr_t)s, 1); }
++static void srw_unlock_s(void *s) { srw_unlock((uint64_t)(uintptr_t)s, 0); }
++static void srw_lock_s(void *s) { srw_lock((uint64_t)(uintptr_t)s, 0); }
+ void I_kernel32_dll_SleepConditionVariableSRW(CPU *c) {
+     int shared = (uint32_t)A3 & 1;   // CONDITION_VARIABLE_LOCKMODE_SHARED
+-    SRW *s = srw_of(A1);
+-    RET(cv_sleep(cv_of(A0), (uint32_t)A2, shared ? srw_unlock_s : srw_unlock_x, shared ? srw_lock_s : srw_lock_x, s));
++    RET(cv_sleep(cv_of(A0), (uint32_t)A2, shared ? srw_unlock_s : srw_unlock_x, shared ? srw_lock_s : srw_lock_x, (void *)(uintptr_t)A1));
+ }
+ void rt_cs_enter(CPU *c, uint64_t cs);
+ void rt_cs_leave(CPU *c, uint64_t cs);
+@@ -376,20 +442,43 @@ void I_kernel32_dll_FlushProcessWriteBuffers(CPU *c) { __atomic_thread_fence(__A
+ void I_kernel32_dll_GetCurrentProcessorNumber(CPU *c) { RET(0); }
+ 
+ // ---------------- threads ----------------
++static qos_class_t win_prio_to_qos(int p) {
++    if (p >= 1) return QOS_CLASS_USER_INTERACTIVE;   // ABOVE_NORMAL / HIGHEST / TIME_CRITICAL
++    if (p == 0) return QOS_CLASS_USER_INITIATED;     // NORMAL (GameThread, Foreground workers)
++    return QOS_CLASS_UTILITY;                        // BELOW_NORMAL / LOWEST / IDLE (E-cores, no I/O throttle)
++}
++static void thread_close(HObj *o) {
++    if (o->ovr) { pthread_override_qos_class_end_np(o->ovr); o->ovr = NULL; }
++}
++static __thread HObj *self_thread_obj;
+ typedef struct { CPU *cpu; uint64_t start, param; HObj *obj; uint64_t handle; } ThreadStart;
+ static void *thread_main(void *p) {
+     ThreadStart *ts = p;
++    self_thread_obj = ts->obj;
+     rt_thread_signals();
+     rt_set_cur(ts->cpu);
+-    h_lock(); while (ts->obj->suspended) pthread_cond_wait(&hcv, &hmu); h_unlock();
++    h_lock();
++    while (ts->obj->suspended) pthread_cond_wait(&hcv, &hmu);
++    ts->obj->pt = pthread_self();
++    qos_class_t q = ts->obj->qos;
++    ts->obj->started = 1;
++    h_unlock();
++    if (q) pthread_set_qos_class_self_np(q, 0);
+     uint64_t a[1] = { ts->param };
+     uint64_t r = guest_call(ts->cpu, ts->start, 1, a);
+-    h_lock(); ts->obj->state = 1; ts->obj->exit_code = (uint32_t)r; h_wake(ts->obj); h_unlock();
++    h_lock();
++    if (ts->obj->ovr) { pthread_override_qos_class_end_np(ts->obj->ovr); ts->obj->ovr = NULL; }
++    ts->obj->state = 1; ts->obj->exit_code = (uint32_t)r; h_wake(ts->obj);
++    h_unlock();
+     return NULL;
+ }
+ static __thread uint64_t self_handle;
+ uint64_t thread_self_handle(void) {
+-    if (!self_handle) { HObj *o = h_alloc(HT_THREAD); o->tid = rt_thread_id(); o->pt = pthread_self(); self_handle = h_new(o); }
++    if (!self_handle) {
++        HObj *o = h_alloc(HT_THREAD);
++        o->tid = rt_thread_id(); o->pt = pthread_self(); o->started = 1; o->close = thread_close;
++        self_handle = h_new(o);
++    }
+     return self_handle;
+ }
+ // A guest thread running start(param): its handle (0 on failure), and its id in *tid. Also std::thread (_Thrd_start).
+@@ -401,6 +490,7 @@ uint64_t rt_create_thread(uint64_t stack, uint64_t start, uint64_t param, uint32
+     ts->obj = h_alloc(HT_THREAD);
+     ts->obj->suspended = (flags & 4) != 0;   // CREATE_SUSPENDED
+     ts->obj->tid = rd32(ts->cpu->gsbase + 0x48);
++    ts->obj->close = thread_close;
+     ts->obj->refs = 0;
+     uint64_t h = h_new(ts->obj);
+     ts->obj->refs = 2;   // the caller's handle + the running thread
+@@ -437,8 +527,33 @@ void I_kernel32_dll_GetExitCodeThread(CPU *c) {
+     h_lock(); HObj *o = h_get(A0); if (A1) wr32(A1, o && o->state ? o->exit_code : 259); h_unlock(); RET(o != NULL);
+ }
+ void I_kernel32_dll_GetThreadId(CPU *c) { HObj *o = h_get(A0 == ~1ull ? thread_self_handle() : A0); RET(o ? o->tid : 0); }
+-void I_kernel32_dll_SetThreadPriority(CPU *c) { RET(1); }
+-void I_kernel32_dll_GetThreadPriority(CPU *c) { RET(0); }
++void I_kernel32_dll_SetThreadPriority(CPU *c) {
++    uint64_t h = A0; int p = (int)(int32_t)A1;
++    qos_class_t q = win_prio_to_qos(p);
++    if (h == ~1ull) {
++        pthread_set_qos_class_self_np(q, 0);
++        uint64_t sh = thread_self_handle();
++        h_lock(); HObj *o = h_get(sh); if (o) { o->prio = p; o->qos = q; o->started = 1; } h_unlock();
++        RET(1); return;
++    }
++    h_lock();
++    HObj *o = h_get(h);
++    if (!o || o->type != HT_THREAD) { h_unlock(); RET(0); return; }
++    o->prio = p; o->qos = q;
++    int is_self = o->pt && pthread_equal(o->pt, pthread_self());
++    if (!is_self && o->started && !o->state && o->pt) {
++        if (o->ovr) { pthread_override_qos_class_end_np(o->ovr); o->ovr = NULL; }
++        o->ovr = pthread_override_qos_class_start_np(o->pt, q, 0);
++    }
++    h_unlock();
++    if (is_self) pthread_set_qos_class_self_np(q, 0);
++    RET(1);
++}
++void I_kernel32_dll_GetThreadPriority(CPU *c) {
++    uint64_t h = A0 == ~1ull ? thread_self_handle() : A0;
++    h_lock(); HObj *o = h_get(h); int p = (o && o->type == HT_THREAD) ? o->prio : 0; h_unlock();
++    RET((uint64_t)(int64_t)p);
++}
+ void I_kernel32_dll_SetThreadAffinityMask(CPU *c) { RET(rt_cpu_mask()); }
+ void I_kernel32_dll_SetThreadIdealProcessor(CPU *c) { RET(0); }
+ void I_kernel32_dll_SetThreadDescription(CPU *c) { RET(0); }
+@@ -447,6 +562,14 @@ void I_kernel32_dll_SetPriorityClass(CPU *c) { RET(1); }
+ void I_kernel32_dll_GetPriorityClass(CPU *c) { RET(0x20); }
+ void I_kernel32_dll_GetProcessAffinityMask(CPU *c) { if (A1) wr64(A1, rt_cpu_mask()); if (A2) wr64(A2, rt_cpu_mask()); RET(1); }
+ void I_kernel32_dll_ExitThread(CPU *c) {
++    if (self_thread_obj) {
++        h_lock();
++        if (self_thread_obj->ovr) { pthread_override_qos_class_end_np(self_thread_obj->ovr); self_thread_obj->ovr = NULL; }
++        self_thread_obj->state = 1;
++        self_thread_obj->exit_code = (uint32_t)A0;
++        h_wake(self_thread_obj);
++        h_unlock();
++    }
+     rt_log("[win32] ExitThread(%u)\n", (unsigned)A0);
+     pthread_exit(NULL);
+ }
+diff --git a/runtime/handles.h b/runtime/handles.h
+index 800029c..baecd36 100644
+--- a/runtime/handles.h
++++ b/runtime/handles.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include <stdint.h>
+ #include <pthread.h>
++#include <pthread/qos.h>
+ 
+ enum { HT_EVENT = 1, HT_MUTEX, HT_SEMAPHORE, HT_THREAD, HT_FILE, HT_TIMER, HT_FIND, HT_OTHER };
+ 
+@@ -11,6 +12,9 @@ typedef struct HObj {
+     uint32_t owner, recursion;   // mutex
+     uint32_t tid, exit_code;     // thread
+     pthread_t pt;
++    int prio, started;           // thread: Windows priority, whether thread_main applied initial QoS
++    qos_class_t qos;             // thread: macOS QoS class mapped from prio
++    pthread_override_t ovr;      // thread: active cross-thread QoS override (if any)
+     int fd;                      // file
+     uint32_t fflags;             // file: CreateFile flags (FILE_FLAG_OVERLAPPED, DELETE_ON_CLOSE, ...)
+     uint64_t iocp, iocp_key;     // file: the completion port it is associated with, and its key (iocp.c)
+diff --git a/runtime/kernel32.c b/runtime/kernel32.c
+index adc42f4..38f9a20 100644
+--- a/runtime/kernel32.c
++++ b/runtime/kernel32.c
+@@ -6,6 +6,7 @@
+ #include <sys/mman.h>
+ #include <time.h>
+ #include <unistd.h>
++#include <mach/mach.h>
+ #include <mach/mach_time.h>
+ #include <malloc/malloc.h>
+ #include <sched.h>
+@@ -91,9 +92,30 @@ static void long_sleep_note(CPU *c, uint32_t ms) {
+     rt_log("[win32] Sleep(%u ms) on thread %u\n", ms, rt_thread_id());
+     rt_backtrace(c);
+ }
+-// usleep takes at most ~4295 s per call and the multiplication overflows past 4294 ms: sleep in nanoseconds
++// usleep takes at most ~4295 s per call and the multiplication overflows past 4294 ms: sleep in nanoseconds.
++// On the process main thread, pump AppKit events in 4 ms slices so dispatch_sync(main_queue) callers never deadlock.
++extern void cocoa_pump(int wait_ms);
+ static void sleep_ms(uint32_t ms) {
+-    if (ms == 0xFFFFFFFFu) { for (;;) pause(); }   // INFINITE
++    int on_main = pthread_main_np();
++    if (ms == 0xFFFFFFFFu) {
++        if (on_main) {
++            for (;;) { struct timespec ts = { 0, 4000000 }; nanosleep(&ts, NULL); cocoa_pump(0); }
++        }
++        for (;;) pause();   // INFINITE
++    }
++    if (on_main && ms > 4) {
++        uint64_t end_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)ms * 1000000ull;
++        for (;;) {
++            uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            if (now >= end_ns) break;
++            uint64_t rem = end_ns - now;
++            if (rem > 4000000ull) rem = 4000000ull;
++            struct timespec ts = { 0, (long)rem };
++            nanosleep(&ts, NULL);
++            cocoa_pump(0);
++        }
++        return;
++    }
+     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000 };
+     while (nanosleep(&ts, &ts) && errno == EINTR) {}
+ }
+@@ -243,11 +265,26 @@ void I_kernel32_dll_VirtualFree(CPU *c) {
+         pthread_mutex_unlock(&vmu);
+         RET(1); return;
+     }
++    int known = (r != NULL);
++    uint64_t r_end = r ? r->base + r->size : 0;
+     pthread_mutex_unlock(&vmu);
+-    // MEM_DECOMMIT: fresh zero pages (and the old ones go back to the system)
++    // MEM_DECOMMIT: Windows pages are 4 KB, macOS arm64 pages are 16 KB.
++    // Remap only whole host pages inside [lo, hi) so the kernel actually reclaims RAM
++    // (unaligned mmap(..., MAP_FIXED) fails with EINVAL), and zero partial edge sub-pages.
+     uint64_t lo = a & ~0xFFFull, hi = (a + A1 + 0xFFF) & ~0xFFFull;
+-    if (!A1 && r) hi = r->base + r->size;   // size 0: the whole region from that address
+-    if (hi > lo) mmap(PTR(lo), hi - lo, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
++    if (!A1 && known) hi = r_end;   // size 0: the whole region from that address
++    if (hi > lo) {
++        uint64_t page = (uint64_t)getpagesize();
++        uint64_t wlo = (lo + page - 1) & ~(page - 1);
++        uint64_t whi = hi & ~(page - 1);
++        if (whi > wlo) {
++            mmap(PTR(wlo), whi - wlo, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
++            if (known && wlo > lo) memset(PTR(lo), 0, wlo - lo);
++            if (known && hi > whi) memset(PTR(whi), 0, hi - whi);
++        } else if (known) {
++            memset(PTR(lo), 0, hi - lo);
++        }
++    }
+     RET(1);
+ }
+ void I_kernel32_dll_VirtualProtect(CPU *c) { if (A3) wr32(A3, 0x04); RET(1); }
+@@ -397,11 +434,17 @@ static void cs_wait(_Atomic uint32_t *w) {
+     for (int i = 0; i < 64; i++) {   // brief spin: most guest critical sections are short
+         v = atomic_load_explicit(w, memory_order_relaxed);
+         if (v == 0 && atomic_compare_exchange_weak_explicit(w, &v, 1, memory_order_acquire, memory_order_relaxed)) return;
+-        __builtin_arm_yield();
++        cpu_pause();
+     }
++    int on_main = pthread_main_np();
+     v = atomic_exchange_explicit(w, 2, memory_order_acquire);
+     while (v != 0) {
+-        os_sync_wait_on_address(w, 2, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE);
++        if (on_main) {
++            if (os_sync_wait_on_address_with_timeout(w, 2, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, 4000000ull) < 0 && errno == ETIMEDOUT)
++                cocoa_pump(0);
++        } else {
++            os_sync_wait_on_address(w, 2, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE);
++        }
+         v = atomic_exchange_explicit(w, 2, memory_order_acquire);
+     }
+ }
+@@ -851,21 +894,30 @@ void I_kernel32_dll_GetStdHandle(CPU *c) {
+     RET(n == -10 ? 0x5354443000000000ull : n == -11 ? 0x5354443100000000ull : 0x5354443200000000ull);
+ }
+ void I_kernel32_dll_InitializeSListHead(CPU *c) { memset(PTR(A0), 0, 16); }
+-static pthread_mutex_t slist_mu = PTHREAD_MUTEX_INITIALIZER;
++static struct { pthread_mutex_t mu; char pad[64]; } slist_mu[64];
++static pthread_once_t slist_once = PTHREAD_ONCE_INIT;
++static void slist_init(void) { for (int i = 0; i < 64; i++) pthread_mutex_init(&slist_mu[i].mu, NULL); }
++static pthread_mutex_t *slist_lock_for(uint64_t a) {
++    pthread_once(&slist_once, slist_init);
++    return &slist_mu[(a >> 6) & 63].mu;
++}
+ void I_kernel32_dll_InterlockedPushEntrySList(CPU *c) {
+-    pthread_mutex_lock(&slist_mu);
++    pthread_mutex_t *mu = slist_lock_for(A0);
++    pthread_mutex_lock(mu);
+     uint64_t old = rd64(A0); wr64(A1, old); wr64(A0, A1); wr16(A0 + 8, rd16(A0 + 8) + 1);
+-    pthread_mutex_unlock(&slist_mu); RET(old);
++    pthread_mutex_unlock(mu); RET(old);
+ }
+ void I_kernel32_dll_InterlockedPopEntrySList(CPU *c) {
+-    pthread_mutex_lock(&slist_mu);
++    pthread_mutex_t *mu = slist_lock_for(A0);
++    pthread_mutex_lock(mu);
+     uint64_t top = rd64(A0); if (top) { wr64(A0, rd64(top)); wr16(A0 + 8, rd16(A0 + 8) - 1); }
+-    pthread_mutex_unlock(&slist_mu); RET(top);
++    pthread_mutex_unlock(mu); RET(top);
+ }
+ void I_kernel32_dll_InterlockedFlushSList(CPU *c) {
+-    pthread_mutex_lock(&slist_mu);
++    pthread_mutex_t *mu = slist_lock_for(A0);
++    pthread_mutex_lock(mu);
+     uint64_t top = rd64(A0); wr64(A0, 0); wr16(A0 + 8, 0);
+-    pthread_mutex_unlock(&slist_mu); RET(top);
++    pthread_mutex_unlock(mu); RET(top);
+ }
+ void I_kernel32_dll_RtlCaptureContext(CPU *c) { memset(PTR(A0), 0, 0x4d0); }
+ void I_kernel32_dll_RtlLookupFunctionEntry(CPU *c) { if (A1) wr64(A1, gimage_base); RET(0); }
+@@ -875,18 +927,54 @@ void I_kernel32_dll_GetFileType(CPU *c) {
+     uint64_t h = A0;
+     RET((h >> 32) == 0x53544430 || (h >> 32) == 0x53544431 || (h >> 32) == 0x53544432 ? 2 : 1);   // console : disk
+ }
++// Live macOS physical RAM & VM pressure (cached up to 250 ms) so UE5 streams/GCs accurately before swap thrashing
++static void host_mem_status(uint64_t *total_out, uint64_t *avail_out, uint32_t *load_out) {
++    static uint64_t total_ram;
++    static pthread_mutex_t mem_mu = PTHREAD_MUTEX_INITIALIZER;
++    static uint64_t last_ns, cached_avail;
++    static uint32_t cached_load = 25;
++    if (!total_ram) {
++        uint64_t m = 0; size_t sz = sizeof m;
++        if (!sysctlbyname("hw.memsize", &m, &sz, NULL, 0) && m) total_ram = m;
++        else total_ram = 16ull << 30;
++    }
++    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    pthread_mutex_lock(&mem_mu);
++    if (!last_ns || now - last_ns > 250000000ull) {
++        vm_statistics64_data_t vm;
++        mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
++        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) == KERN_SUCCESS) {
++            uint64_t page = (uint64_t)getpagesize();
++            uint64_t avail = (uint64_t)(vm.free_count + vm.inactive_count + vm.purgeable_count) * page;
++            if (avail > total_ram) avail = total_ram;
++            cached_avail = avail;
++            cached_load = total_ram ? (uint32_t)(((total_ram - avail) * 100ull) / total_ram) : 25;
++        } else {
++            cached_avail = total_ram * 3 / 4;
++            cached_load = 25;
++        }
++        last_ns = now;
++    }
++    *total_out = total_ram;
++    *avail_out = cached_avail;
++    *load_out = cached_load;
++    pthread_mutex_unlock(&mem_mu);
++}
+ // MEMORYSTATUSEX (64 bytes)
+ void I_kernel32_dll_GlobalMemoryStatusEx(CPU *c) {
+-    uint64_t b = A0, total = 16ull << 30, avail = 12ull << 30;
+-    wr32(b + 4, 25);                       // dwMemoryLoad
++    uint64_t b = A0, total = 0, avail = 0; uint32_t load = 25;
++    host_mem_status(&total, &avail, &load);
++    wr32(b + 4, load);                     // dwMemoryLoad
+     wr64(b + 8, total); wr64(b + 16, avail);
+     wr64(b + 24, total * 2); wr64(b + 32, avail * 2);
+     wr64(b + 40, 128ull << 40); wr64(b + 48, 120ull << 40); wr64(b + 56, 0);
+     RET(1);
+ }
+ void I_kernel32_dll_GlobalMemoryStatus(CPU *c) {
+-    uint64_t b = A0; wr32(b, 56); wr32(b + 4, 25);
+-    wr64(b + 8, 16ull << 30); wr64(b + 16, 12ull << 30); wr64(b + 24, 32ull << 30); wr64(b + 32, 24ull << 30);
++    uint64_t b = A0, total = 0, avail = 0; uint32_t load = 25;
++    host_mem_status(&total, &avail, &load);
++    wr32(b, 56); wr32(b + 4, load);
++    wr64(b + 8, total); wr64(b + 16, avail); wr64(b + 24, total * 2); wr64(b + 32, avail * 2);
+     wr64(b + 40, 128ull << 40); wr64(b + 48, 120ull << 40);
+ }
+ 
+@@ -1081,7 +1169,6 @@ void I_kernel32_dll_GetProfileIntA(CPU *c) { RET((uint32_t)A2); }
+ // GetThreadTimes(thread, *creation, *exit, *kernel, *user): FILETIMEs in 100 ns units. The calling thread's own
+ // CPU times come from Mach: the calling thread (GetCurrentThread's pseudo handle) or any running thread by its handle
+ // (the engine's performance overlay samples its worker threads this way: zeros hid their CPU rows).
+-#include <mach/mach.h>
+ #include "handles.h"
+ void I_kernel32_dll_GetThreadTimes(CPU *c) {
+     uint64_t kern = 0, user = 0;
 diff --git a/runtime/rt.c b/runtime/rt.c
 index 600f760..ba8cf9f 100644
 --- a/runtime/rt.c
@@ -230,3 +867,38 @@ index b556fda..1c5a82b 100644
  }
  // CoCreateInstance hook: CLSID_MMDeviceEnumerator {BCDE0395-E52F-467C-8E3D-C4579291692E}
  uint32_t wasapi_cocreate(uint64_t clsid, uint64_t iid, uint64_t ppv) {
+diff --git a/tools/recomp64.py b/tools/recomp64.py
+index a54ad7b..b16abb5 100644
+--- a/tools/recomp64.py
++++ b/tools/recomp64.py
+@@ -475,7 +475,9 @@ class FuncGen:
+         if m in ("repz ret", "rep ret", "repz ret ", "bnd ret"): m = "ret"
+         if m == "movnti": m = "mov"   # non-temporal hint only
+         if self.mmx(i, m, ops): return
+-        if m in ("nop", "pause", "lfence", "sfence", "mfence", "cld", "wait", "fwait", "endbr64", "clflush") or m.startswith(("prefetch", "nop")):
++        if m == "pause":
++            e("cpu_pause();"); return
++        if m in ("nop", "lfence", "sfence", "mfence", "cld", "wait", "fwait", "endbr64", "clflush") or m.startswith(("prefetch", "nop")):
+             return
+         if m == "int3" or m == "ud2" or m == "hlt":
+             e('bad_insn(c, 0x%xull, "%s"); return;' % (i.address, m)); return
+@@ -564,7 +566,7 @@ class FuncGen:
+         if m == "cpuid": e("cpu_cpuid(c);"); return
+         if m == "xgetbv": e("C.rax = 7; C.rdx = 0;"); return
+         if m == "rdtsc":
+-            e("{ uint64_t t = __builtin_readcyclecounter(); C.rax = (uint32_t)t; C.rdx = t >> 32; }"); return
++            e("{ uint64_t t = cpu_rdtsc(); C.rax = (uint32_t)t; C.rdx = t >> 32; }"); return
+         if m == "syscall" or m == "int":
+             e("cpu_syscall_trap(c, 0x%xull); return;" % i.address); return
+         if self.sse(i, m, ops): return
+@@ -758,8 +760,8 @@ class FuncGen:
+               " else memmove(P8(d_), P8(s_), k * %d); C.rsi += k * %d; C.rdi += k * %d; C.rcx = 0; }" % (n, WR[n], n, RD[n], n, n, n, n))
+             return True
+         if op == "stos" and rep:
+-            if n == 1: e("{ uint64_t k = C.rcx; memset(P8(C.rdi), (uint8_t)C.rax, k); C.rdi += k; C.rcx = 0; }")
+-            else: e("{ uint64_t k = C.rcx; %s v = (%s)C.rax; for (uint64_t j = 0; j < k; j++) %s(C.rdi + j * %d, v); C.rdi += k * %d; C.rcx = 0; }" % (T, T, WR[n], n, n))
++            if n == 1: e("{ uint64_t k = C.rcx; memset(P8(C.rdi), (uint8_t)C.rax, k); __atomic_thread_fence(__ATOMIC_RELEASE); C.rdi += k; C.rcx = 0; }")
++            else: e("{ uint64_t k = C.rcx; %s v = (%s)C.rax; if (!v) memset(P8(C.rdi), 0, k * %d); else { for (uint64_t j = 0; j < k; j++) memcpy(P8(C.rdi + j * %d), &v, %d); } __atomic_thread_fence(__ATOMIC_RELEASE); C.rdi += k * %d; C.rcx = 0; }" % (T, T, n, n, n, n))
+             return True
+         if op == "movs": e("%s(C.rdi, %s(C.rsi)); C.rsi += %d; C.rdi += %d;" % (WR[n], RD[n], n, n)); return True
+         if op == "stos": e("%s(C.rdi, (%s)C.rax); C.rdi += %d;" % (WR[n], T, n)); return True

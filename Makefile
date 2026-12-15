@@ -38,7 +38,7 @@ MACOS_MIN = 15.0
 # The translated game is 94 MB of x86 code: debug info for it alone would take tens of GB of objects. The generated
 # code is built without -g (GEN_DEBUG=-g1 or -g brings it back for a debugging session).
 GEN_DEBUG ?=
-GEN_CFLAGS = -O2 $(GEN_DEBUG) $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(GEN_WARN) -I$(FW)/runtime
+GEN_CFLAGS = -O2 -DRT_RELAX_FP -mcpu=apple-m1 $(GEN_DEBUG) $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(GEN_WARN) -I$(FW)/runtime
 include $(FW)/recomp.mk
 CFLAGS := $(filter-out -O1 -g,$(CFLAGS)) -O3
 LDFLAGS += -mmacosx-version-min=$(MACOS_MIN) -Wl,-dead_strip -Wl,-S,-x   # (-S -x: no debug info, no local symbols: 12 MB less)
@@ -111,8 +111,10 @@ $(foreach p,$(WWISE_PLUGINS),$(eval $(call WWISE_RULE,$(word 1,$(subst :, ,$(p))
 gen: patch-framework check-exe
 patch-framework:
 	@if [ -f tools/framework.patch ] && [ -d $(FW)/runtime ]; then \
-		patch -p1 -d $(FW) -f -R -s -C < tools/framework.patch >/dev/null 2>&1 || \
-		patch -p1 -d $(FW) -f -N -s < tools/framework.patch; \
+		if ! patch -p1 -d $(FW) -f -R -s -C < tools/framework.patch >/dev/null 2>&1; then \
+			git -C $(FW) checkout -- . 2>/dev/null || true; \
+			patch -p1 -d $(FW) -f -N -s < tools/framework.patch; \
+		fi; \
 	fi
 .PHONY: patch-framework
 boot: patch-framework

@@ -122,6 +122,15 @@ __attribute__((constructor)) static void maybe_load_fsr4(void) {
         if (access(anr, R_OK) == 0) setenv("FSR4_ANR_RUNTIME", anr, 0);
     }
 
+    const char *anr_opt_out = getenv("SH2_ANR");
+    if (!(anr_opt_out && atoi(anr_opt_out) == 0) && getenv("FSR4_ANR_RUNTIME")) {
+        // libfsr4hook.dylib's initializeFG() returns early unless FSR4_GLOBAL_MODE is set,
+        // and fsr4_anr_refresh_settings() selects ANR 2x when FSR4_FG=anr.
+        // Leave FSR4_ANR_COLOR unset so ANR auto-detects srgb (BGRA8) vs pq10 (RGB10A2 HDR10).
+        setenv("FSR4_GLOBAL_MODE", "1", 0);
+        setenv("FSR4_FG", "anr", 0);
+    }
+
     setenv("FSR4_REPLACE", "1", 0);
     if (!dlopen(resolved_hook, RTLD_NOW | RTLD_GLOBAL)) {
         fprintf(stderr, "[sh2-recomp] FSR4 dlopen failed (falling back to MetalFX): %s\n", dlerror());

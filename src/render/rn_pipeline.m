@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #include <dirent.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,7 +26,7 @@ enum { VERTEX_BUFFER0 = 6, STAGE_IN_ATTRIBUTE0 = 11, ZERO_BUFFER = 6 + 17 };   /
 // - Loaded shards are immutable (lock-free parallel lookup across all threads).
 // - Active write buckets are detached under a brief mutex and serialized on a background thread with ZERO locks held,
 //   so serialization never stalls the game or render threads.
-enum { AR_SHARD_MAX_PSOS = 3500, AR_MAX_SHARDS = 24, AR_IDLE_MIN_PSOS = 250 };
+enum { AR_SHARD_MAX_PSOS = 2000, AR_MAX_SHARDS = 36, AR_IDLE_MIN_PSOS = 250 };
 static const uint64_t AR_IDLE_NS = 10000000000ULL;   // 10 s idle before flushing a >=250 PSO partial shard
 
 typedef struct ArBucket {
@@ -103,6 +104,7 @@ static void archive_save_bucket(ArBucket *b) {
 static void *archive_saver(void *arg) {
     (void)arg;
     pthread_setname_np("PipelineArchiveSaver");
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     pthread_mutex_lock(&ar_mu);
     for (;;) {
         if (ar_save_head) {

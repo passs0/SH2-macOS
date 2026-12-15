@@ -4,6 +4,7 @@
 // names, read out of the contents the engine passes. A shader's resource table (rn_shader.m) then says which of
 // them go to which of its registers (rn_draw.m).
 #import <Metal/Metal.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <stdatomic.h>
 #include "rn.h"
@@ -38,16 +39,166 @@ unsigned rn_static_slot(uint32_t hash) {
     }
     return 255;
 }
+// power-of-two shared buffer pool (256 B .. 256 KB): eliminates millions of per-frame kernel allocations
+enum { UB_MIN_SHIFT = 8, UB_BUCKETS = 11 };
+typedef struct { void *obj; uint64_t seq; } UbRetired;
+typedef struct {
+    pthread_mutex_t mu;
+    void **free_bufs;
+    size_t free_n, free_cap, max_free;
+    UbRetired *ret;
+    size_t ret_head, ret_tail, ret_cap;
+} UbBucket;
+static UbBucket ub_pool[UB_BUCKETS] = {
+    { .mu = PTHREAD_MUTEX_INITIALIZER, .max_free = 2048 },
+    { .mu = PTHREAD_MUTEX_INITIALIZER, .max_free = 2048 },
+    { .mu = PTHREAD_MUTEX_INITIALIZER, .max_free = 2048 },
+    { .mu = PTHREAD_MUTEX_INITIALIZER, .max_free = 1024 },
+    { .mu = PTHREAD_MUTEX_INITIALIZER, .max_free = 1024 },
+    { .mu = PTHREAD_MUTEX_INITIALIZER, .max_free = 512 },
+    { .mu = PTHREAD_MUTEX_INITIALIZER, .max_free = 256 },
+    { .mu = PTHREAD_MUTEX_INITIALIZER, .max_free = 128 },
+    { .mu = PTHREAD_MUTEX_INITIALIZER, .max_free = 64 },
+    { .mu = PTHREAD_MUTEX_INITIALIZER, .max_free = 32 },
+    { .mu = PTHREAD_MUTEX_INITIALIZER, .max_free = 16 },
+};
+static int ub_bucket(uint32_t size, uint32_t *out_cap) {
+    if (!size || size > (1u << (UB_MIN_SHIFT + UB_BUCKETS - 1))) return -1;
+    for (int b = 0; b < UB_BUCKETS; b++) {
+        uint32_t c = 1u << (UB_MIN_SHIFT + b);
+        if (size <= c) { if (out_cap) *out_cap = c; return b; }
+    }
+    return -1;
+}
+static void ub_drain_locked(int b) {
+    UbBucket *bk = &ub_pool[b];
+    while (bk->ret_head < bk->ret_tail && rn_cmd_done(bk->ret[bk->ret_head].seq)) {
+        void *obj = bk->ret[bk->ret_head++].obj;
+        if (bk->free_n < bk->max_free) {
+            if (bk->free_n == bk->free_cap) {
+                bk->free_cap = bk->free_cap ? bk->free_cap * 2 : 128;
+                bk->free_bufs = realloc(bk->free_bufs, bk->free_cap * sizeof *bk->free_bufs);
+            }
+            bk->free_bufs[bk->free_n++] = obj;
+        } else {
+            CFRelease(obj);
+        }
+    }
+    if (bk->ret_head == bk->ret_tail) { bk->ret_head = bk->ret_tail = 0; }
+    else if (bk->ret_head > 4096) {
+        size_t live = bk->ret_tail - bk->ret_head;
+        memmove(bk->ret, bk->ret + bk->ret_head, live * sizeof *bk->ret);
+        bk->ret_head = 0; bk->ret_tail = live;
+    }
+}
+void *rn_buf_pool_alloc(uint32_t size, uint32_t *out_cap) {
+    uint32_t cap = 0;
+    int b = ub_bucket(size, &cap);
+    if (b >= 0) {
+        UbBucket *bk = &ub_pool[b];
+        pthread_mutex_lock(&bk->mu);
+        if (!bk->free_n) ub_drain_locked(b);
+        if (bk->free_n > 0) {
+            void *obj = bk->free_bufs[--bk->free_n];
+            pthread_mutex_unlock(&bk->mu);
+            *out_cap = cap;
+            return obj;
+        }
+        pthread_mutex_unlock(&bk->mu);
+    }
+    id<MTLBuffer> buf = [(__bridge id<MTLDevice>)rn_gpu.mtl newBufferWithLength:b >= 0 ? cap : size options:MTLResourceStorageModeShared];
+    rn_track((__bridge void *)buf, 2);
+    *out_cap = b >= 0 ? cap : 0;
+    return (void *)CFBridgingRetain(buf);
+}
+void rn_buf_pool_release(void *obj, uint32_t cap) {
+    if (!obj) return;
+    uint32_t bcap = 0;
+    int b = ub_bucket(cap, &bcap);
+    if (b < 0 || bcap != cap) { rn_release_later(obj); return; }
+    UbBucket *bk = &ub_pool[b];
+    pthread_mutex_lock(&bk->mu);
+    uint64_t seq = rn_cmd_retire_seq();
+    if (bk->ret_tail - bk->ret_head > 64) ub_drain_locked(b);
+    if (bk->ret_tail == bk->ret_cap) {
+        if (bk->ret_head > 0) {
+            size_t live = bk->ret_tail - bk->ret_head;
+            memmove(bk->ret, bk->ret + bk->ret_head, live * sizeof *bk->ret);
+            bk->ret_head = 0; bk->ret_tail = live;
+        }
+        if (bk->ret_tail == bk->ret_cap) {
+            bk->ret_cap = bk->ret_cap ? bk->ret_cap * 2 : 256;
+            bk->ret = realloc(bk->ret, bk->ret_cap * sizeof *bk->ret);
+        }
+    }
+    bk->ret[bk->ret_tail++] = (UbRetired){ obj, seq };
+    pthread_mutex_unlock(&bk->mu);
+}
+void rn_uniform_release(void *obj, uint32_t cap) { rn_buf_pool_release(obj, cap); }
+void rn_uniform_drain(void) {
+    for (int b = 0; b < UB_BUCKETS; b++) {
+        pthread_mutex_lock(&ub_pool[b].mu);
+        ub_drain_locked(b);
+        pthread_mutex_unlock(&ub_pool[b].mu);
+    }
+}
+// Exact-size renamed buffer cache (<= 4 MB): guarantees mb.length == size for buffer views & stream sources
+enum { EXACT_MAX = 128, EXACT_MAX_BYTES = 4u << 20 };
+static struct { void *obj; uint64_t size, seq; } exact_pool[EXACT_MAX];
+static pthread_mutex_t exact_mu = PTHREAD_MUTEX_INITIALIZER;
+void *rn_buf_exact_alloc(uint64_t size) {
+    if (!size || size > EXACT_MAX_BYTES) return NULL;
+    pthread_mutex_lock(&exact_mu);
+    for (int i = 0; i < EXACT_MAX; i++) {
+        if (exact_pool[i].obj && exact_pool[i].size == size && rn_cmd_done(exact_pool[i].seq)) {
+            void *obj = exact_pool[i].obj;
+            exact_pool[i].obj = NULL;
+            pthread_mutex_unlock(&exact_mu);
+            return obj;
+        }
+    }
+    pthread_mutex_unlock(&exact_mu);
+    return NULL;
+}
+void rn_buf_exact_release(void *obj, uint64_t size) {
+    if (!obj) return;
+    if (!size || size > EXACT_MAX_BYTES) { rn_release_later(obj); return; }
+    uint64_t seq = rn_cmd_retire_seq();
+    pthread_mutex_lock(&exact_mu);
+    int empty = -1, oldest_done = -1;
+    for (int i = 0; i < EXACT_MAX; i++) {
+        if (!exact_pool[i].obj) { empty = i; break; }
+        if (rn_cmd_done(exact_pool[i].seq) && (oldest_done < 0 || exact_pool[i].seq < exact_pool[oldest_done].seq))
+            oldest_done = i;
+    }
+    int dst = empty >= 0 ? empty : oldest_done;
+    if (dst >= 0) {
+        if (exact_pool[dst].obj) CFRelease(exact_pool[dst].obj);
+        exact_pool[dst].obj = obj;
+        exact_pool[dst].size = size;
+        exact_pool[dst].seq = seq;
+        pthread_mutex_unlock(&exact_mu);
+        return;
+    }
+    pthread_mutex_unlock(&exact_mu);
+    rn_release_later(obj);
+}
+
 // reads constants and resource table out of the engine's contents
 static void fill(RnRes *r, uint64_t layout, uint64_t contents) {
     RnUB *u = r->data;
     uint32_t size = rd32(layout + UBL_CONSTANT_SIZE);
     if (size) {
-        // fresh memory each time: draws already encoded this frame still read the old contents
-        id<MTLBuffer> b = [(__bridge id<MTLDevice>)rn_gpu.mtl newBufferWithBytes:PTR(contents) length:size options:MTLResourceStorageModeShared];
-        rn_track((__bridge void *)b, 2);
-        if (r->obj) rn_keep_until_frame_end(r->obj);
-        r->obj = (void *)CFBridgingRetain(b);
+        // pooled storage per update: draws already encoded this frame still read the old contents
+        uint32_t new_cap = 0;
+        void *new_obj = rn_buf_pool_alloc(size, &new_cap);
+        memcpy(((__bridge id<MTLBuffer>)new_obj).contents, PTR(contents), size);
+        void *old_obj = r->obj;
+        uint32_t old_cap = u->cap;
+        r->obj = new_obj;
+        r->size = size;
+        u->cap = new_cap;
+        if (old_obj) rn_uniform_release(old_obj, old_cap);
     }
     uint64_t res = rd64(layout + UBL_RESOURCES);
     for (uint32_t i = 0; i < u->nres; i++) {

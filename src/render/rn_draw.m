@@ -87,6 +87,7 @@ static int away(void) {
     static int on = -1; if (on < 0) on = getenv("RT_RN_RHI_THREAD") && atoi(getenv("RT_RN_RHI_THREAD"));
     return on && home_known && !pthread_equal(home_thread, pthread_self());
 }
+static int off_home(void) { return home_known && !pthread_equal(home_thread, pthread_self()); }
 static _Atomic int cb_open;
 const char *rn_encoding_thread_name(void) { static char nm[64]; nm[0] = 0; if (enc_known) pthread_getname_np(enc_thread, nm, sizeof nm); return nm; }
 int rn_on_encoding_thread(void) { return enc_known && pthread_equal(enc_thread, pthread_self()); }      // the thread commands are encoded on
@@ -94,13 +95,17 @@ static _Atomic uint64_t nflush[2];      // [1]: passes that went on in a new enc
 static int pass_open;                   // between RHIBeginRenderPass and RHIEndRenderPass
 static _Atomic uint64_t nforeign;       // uses of the command buffer from another thread than the one that began it
 const char *rn_encoding_thread_name(void);
-static id<MTLCommandBuffer> rn_cmd_ensure_locked(void) {
+static id<MTLCommandQueue> ensure_queue_locked(void) {
     if (!X.queue) {
         X.queue = [dev() newCommandQueue]; X.zeros = [dev() newBufferWithLength:4096 options:MTLResourceStorageModeShared];
         pthread_t t; pthread_create(&t, NULL, gpu_guard, NULL); pthread_detach(t);
     }
+    return X.queue;
+}
+static id<MTLCommandBuffer> rn_cmd_ensure_locked(void) {
+    id<MTLCommandQueue> q = ensure_queue_locked();
     if (!X.cb) {
-        id<MTLCommandBuffer> cb = [X.queue commandBuffer];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
         X.cb = cb; X.chunks = [NSMutableArray new]; X.chunk = nil;
         uint64_t seq = ++cb_seq; cb_ring[seq & 63] = cb; enc_thread = pthread_self(); enc_known = 1; cb_open = 1;
         cb_trace_n[seq & 63] = 0; cb_trace[seq & 63][0] = 0; cb_ops = 0;
@@ -135,6 +140,7 @@ static void later_drain(void) {
     for (size_t i = 0; i < later_n; i++) { if (later[i].seq <= done) CFRelease(later[i].obj); else later[k++] = later[i]; }
     later_n = k;
     pthread_mutex_unlock(&later_mu);
+    rn_uniform_drain();
 }
 size_t rn_later_count(void) { return later_n; }
 // RT_RN_MEMTRACK=1: every Metal buffer and texture made here is remembered (weakly) by what it is for, and the memory line
@@ -167,7 +173,7 @@ void rn_release_later(void *obj) {
 }
 // Command buffers are numbered: what is encoded now has run on the GPU once rn_cmd_done(rn_cmd_seq()).
 uint64_t rn_cmd_seq(void) {
-    if (away()) return cb_seq + !cb_open;
+    if (away() || off_home()) return cb_seq + !cb_open;
     pthread_mutex_lock(&cb_mu);
     rn_cmd_ensure_locked();
     uint64_t seq = cb_seq;
@@ -175,6 +181,7 @@ uint64_t rn_cmd_seq(void) {
     return seq;
 }    // (from another thread: the number it will get)
 int rn_cmd_done(uint64_t seq) { return cb_done >= seq; }
+uint64_t rn_cmd_retire_seq(void) { return cb_seq + 1; }
 // Waits for that one, if it has not run yet (the render thread's): for that command buffer alone, not for all that
 // has been sent since. The engine fetches the last frame's occlusion queries, waiting, at the start of every frame;
 // they are in a command buffer of their own (ctx_EndRenderPass), which the GPU has run long before the rest of that
@@ -183,7 +190,7 @@ static double secs(void);
 static _Atomic uint64_t t_wait_us, t_waits;
 int rn_cmd_wait(uint64_t seq) {     // 0: given up (from another thread than the RHI thread)
     if (rn_cmd_done(seq)) return 1;
-    if (away()) {      // the RHI thread sends it: until then (the engine has flushed its commands to that thread before it waits)
+    if (away() || off_home()) {      // the RHI thread sends it: until then (the engine has flushed its commands to that thread before it waits)
         for (int i = 0; i < 5000 && seq > cb_committed; i++) usleep(100);
         if (seq > cb_committed) { static _Atomic int n; if (n++ < 8) RN_LOG("a wait for command buffer %llu from another thread than the RHI thread: not sent after half a second\n", (unsigned long long)seq); return 0; }
     }
@@ -295,7 +302,7 @@ void rn_gpu_wait(void) {
     id<MTLCommandBuffer> cb = X.cb;
     id<MTLCommandBuffer> last = X.last;
     pthread_mutex_unlock(&cb_mu);
-    if (cb && !away()) rn_cmd_commit(nil, 1);
+    if (cb && !away() && !off_home()) rn_cmd_commit(nil, 1);
     else if (last) { double w = secs(); [last waitUntilCompleted]; t_wait_us += (uint64_t)((secs() - w) * 1e6); t_waits++; }
 }
 void rn_blit_buffer(id<MTLBuffer> from, uint64_t from_offset, id<MTLBuffer> to, uint64_t to_offset, uint64_t n) {
@@ -306,6 +313,17 @@ void rn_blit_buffer(id<MTLBuffer> from, uint64_t from_offset, id<MTLBuffer> to, 
 }
 // n mip levels of one 2D texture into another of the same format (texture streaming: the mips two sizes of a texture share)
 void rn_blit_mips(void *from, unsigned from_level, void *to, unsigned to_level, unsigned n) {
+    if (off_home()) {
+        pthread_mutex_lock(&cb_mu);
+        id<MTLCommandQueue> q = ensure_queue_locked();
+        pthread_mutex_unlock(&cb_mu);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:(__bridge id<MTLTexture>)from sourceSlice:0 sourceLevel:from_level toTexture:(__bridge id<MTLTexture>)to destinationSlice:0 destinationLevel:to_level sliceCount:1 levelCount:n];
+        [blit endEncoding];
+        [cb commit];
+        return;
+    }
     end_pass();
     id<MTLBlitCommandEncoder> blit = [rn_cmd() blitCommandEncoder];
     [blit copyFromTexture:(__bridge id<MTLTexture>)from sourceSlice:0 sourceLevel:from_level toTexture:(__bridge id<MTLTexture>)to destinationSlice:0 destinationLevel:to_level sliceCount:1 levelCount:n];
@@ -315,14 +333,59 @@ void rn_blit_mips(void *from, unsigned from_level, void *to, unsigned to_level, 
 // tiles out of, and fills again): the upload is a command too, after theirs.
 static _Atomic uint64_t nordered;
 void rn_blit_upload(id<MTLTexture> t, unsigned level, unsigned slice, const void *data, uint32_t pitch, uint32_t rows, MTLRegion reg) {
-    id<MTLBuffer> b = [dev() newBufferWithBytes:data length:(NSUInteger)pitch * rows * reg.size.depth options:MTLResourceStorageModeShared];
-    rn_track((__bridge void *)b, 4);
+    size_t len = (size_t)pitch * rows * reg.size.depth;
+    if (!len) return;
+    uint32_t cap = 0;
+    void *bp = rn_buf_pool_alloc(len <= UINT32_MAX ? (uint32_t)len : UINT32_MAX, &cap);
+    id<MTLBuffer> b = (__bridge id<MTLBuffer>)bp;
+    memcpy(b.contents, data, len);
+    if (off_home()) {
+        // Never touch the render thread's open command buffer from a worker thread (e.g. texture streaming/init).
+        pthread_mutex_lock(&cb_mu);
+        id<MTLCommandQueue> q = ensure_queue_locked();
+        pthread_mutex_unlock(&cb_mu);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:(NSUInteger)pitch * rows sourceSize:reg.size
+                   toTexture:t destinationSlice:slice destinationLevel:level destinationOrigin:reg.origin];
+        [blit endEncoding];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done_cb) {
+            (void)done_cb;
+            if (cap) rn_buf_pool_release(bp, cap); else CFRelease(bp);
+        }];
+        [cb commit];
+        return;
+    }
     end_pass();
     id<MTLBlitCommandEncoder> blit = [rn_cmd() blitCommandEncoder];
     [blit copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:(NSUInteger)pitch * rows sourceSize:reg.size
                toTexture:t destinationSlice:slice destinationLevel:level destinationOrigin:reg.origin];
     [blit endEncoding];
+    rn_buf_pool_release(bp, cap);
     if (++nordered == 1 || nordered == 1000) RN_LOG("texture uploads put in order after copies out of the texture: %llu\n", (unsigned long long)nordered);
+}
+void rn_readback_texture_private(void *tex, unsigned level, unsigned slice, uint32_t pitch, uint32_t rows, uint32_t w, uint32_t h, uint32_t d, void *dst) {
+    if (!tex || !dst || !w || !h || !d || !pitch || !rows) return;
+    size_t len = (size_t)pitch * rows * d;
+    if (!len) return;
+    if (!off_home()) rn_cmd_commit(nil, 0);
+    pthread_mutex_lock(&cb_mu);
+    id<MTLCommandQueue> q = ensure_queue_locked();
+    pthread_mutex_unlock(&cb_mu);
+    uint32_t cap = 0;
+    void *bp = rn_buf_pool_alloc(len <= UINT32_MAX ? (uint32_t)len : UINT32_MAX, &cap);
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)bp;
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromTexture:(__bridge id<MTLTexture>)tex sourceSlice:slice sourceLevel:level
+             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, d)
+                 toBuffer:buf destinationOffset:0 destinationBytesPerRow:pitch
+       destinationBytesPerImage:(NSUInteger)pitch * rows];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    memcpy(dst, buf.contents, len);
+    if (cap) rn_buf_pool_release(bp, cap); else CFRelease(bp);
 }
 // ---- RT_RN_GPU_PROFILE=1: GPU time by the engine's event names ----
 // Each render pass and each dispatch goes in a command buffer of its own, and the time the GPU spent on it is added
@@ -341,7 +404,7 @@ static void prof_cut_name(const char *name);
 static void prof_flush(void) { if (prof == 1 && prof_pending[0]) { char n[96]; memcpy(n, prof_pending, 96); prof_pending[0] = 0; prof_cut_name(n); } }
 static void prof_cut(const char *kind) {
     if (prof == 2 && X.cb) { rn_cmd_commit(nil, 0); return; }      // RT_RN_SPLIT=1: a command buffer each, for the guard to name
-    if (prof <= 0) { if (X.cb && !pass_open && cb_ops >= 96) rn_cmd_commit(nil, 0); return; }
+    if (prof <= 0) { if (X.cb && !pass_open && cb_ops >= 256) rn_cmd_commit(nil, 0); return; }
     prof_flush();
     char name[96]; prof_name(name, kind);
     prof_cut_name(name);
@@ -662,6 +725,7 @@ uint64_t rn_query_result(RnRes *q) {
     return n;
 }
 static void ctx_BeginRenderPass(CPU *c) {
+    if (!home_known) { home_thread = pthread_self(); home_known = 1; }
     uint64_t info = A1;
     pass_open = 1;
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -750,7 +814,8 @@ static void ctx_BeginRenderPass(CPU *c) {
         rp.visibilityResultBuffer = pick_cur = [dev() newBufferWithLength:8 * 4096 options:MTLResourceStorageModeShared]; pick_slot = 0;
         static NSMutableArray *keep; if (!keep) keep = [NSMutableArray new]; [keep addObject:pick_cur];     // (the records point into them)
     }
-    if (continues(rp)) { X.open = nil; nmerged++; prof_pending[0] = 0; }
+    int merged = continues(rp);
+    if (merged) { X.open = nil; nmerged++; prof_pending[0] = 0; }
     else {
     prof_flush();
     end_pass();
@@ -762,10 +827,12 @@ static void ctx_BeginRenderPass(CPU *c) {
     if (watched) [X.enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
     vis_pass = queries ? (int)++vis_passes : 0; vis_next = 0; vis_stat[3] += queries;
     rp.visibilityResultBuffer = nil;
-    X.rp = [rp copy];
-    for (int i = 0; i < 8; i++) if (X.rp.colorAttachments[i].texture) X.rp.colorAttachments[i].loadAction = MTLLoadActionLoad;
-    if (X.rp.depthAttachment.texture) X.rp.depthAttachment.loadAction = MTLLoadActionLoad;
-    if (X.rp.stencilAttachment.texture) X.rp.stencilAttachment.loadAction = MTLLoadActionLoad;
+    if (!merged) {
+        X.rp = [rp copy];
+        for (int i = 0; i < 8; i++) if (X.rp.colorAttachments[i].texture) X.rp.colorAttachments[i].loadAction = MTLLoadActionLoad;
+        if (X.rp.depthAttachment.texture) X.rp.depthAttachment.loadAction = MTLLoadActionLoad;
+        if (X.rp.stencilAttachment.texture) X.rp.stencilAttachment.loadAction = MTLLoadActionLoad;
+    }
     if (prof > 0 || dump_state == 2 || watch || geo_on) {      // the pass's name and size stand in for an event name
         char nm[64]; int i = 0; uint64_t np = A2;
         for (; np && i < 63; i++) { unsigned ch = rd16(np + 2 * i); if (!ch) break; nm[i] = ch < 127 ? (char)ch : '?'; }
@@ -1437,7 +1504,17 @@ static void dump_compute(RnShader *sh) {
 // The jitter and the motion vectors' scale are read from that pass's constants (FSR's: fJitter, fMotionVectorScale).
 void rn_metalfx_set(int on) { if (on != mfx_on) RN_LOG("MetalFX upscaling %s\n", on ? "on (in FSR 3's place)" : "off"); mfx_on = on; }
 static uint64_t mfx_stamp; static float mfx_jitter[2], mfx_tan_half_fov; static id<MTLTexture> mfx_frame_depth, mfx_frame_motion;      // for the frame between (rn_viewport.m)
-static id<MTLFXTemporalScaler> mfx; static id<MTLTexture> mfx_depth, mfx_motion, mfx_tmp; static NSUInteger mfx_key[4]; static int mfx_reset;
+enum { MFX_CACHE = 4 };
+typedef struct {
+    id<MTLFXTemporalScaler> scaler;
+    id<MTLTexture> tmp;
+    NSUInteger key[6];   // w, h, ow, oh, colorFmt | (outFmt << 32), depthFmt | (motionFmt << 32)
+    uint64_t lru;
+} MfxSlot;
+static MfxSlot mfx_cache[MFX_CACHE];
+static int mfx_active = -1;
+static uint64_t mfx_lru_seq;
+static id<MTLTexture> mfx_depth, mfx_motion; static int mfx_reset;
 static NSUInteger mfx_w, mfx_h, mfx_ow, mfx_oh;
 static int mfx_probe; void rn_metalfx_probe(void) { mfx_probe = 400; }     // (rn_cvar.c: the next 400 dispatches are logged)
 static int mfx_role(const char *name) {
@@ -1477,7 +1554,7 @@ static const void *cs_constants(RnShader *sh, int which, NSUInteger *len) {     
         if (n++ != which) continue;
         if (st->global_set[slot]) { *len = GLOBAL_CB_BYTES / 16; return st->global[slot]; }
         RnRes *r = rn_res_find(st->ub[slot]);
-        if (r && r->kind == RN_RES_UNIFORM && r->obj) { *len = ((__bridge id<MTLBuffer>)r->obj).length; return ((__bridge id<MTLBuffer>)r->obj).contents; }
+        if (r && r->kind == RN_RES_UNIFORM && r->obj) { *len = r->size ? (NSUInteger)r->size : ((__bridge id<MTLBuffer>)r->obj).length; return ((__bridge id<MTLBuffer>)r->obj).contents; }
         return NULL;
     }
     return NULL;
@@ -1545,12 +1622,22 @@ static id<MTLTexture> mfx_sanitize_color(id<MTLTexture> t, NSUInteger w, NSUInte
         if (!pipe) RN_LOG("MetalFX: colour sanitize kernel failed: %s\n", e.localizedDescription.UTF8String);
     }
     if (!pipe) return mfx_fit(t, w, h, req, 0);
-    static id<MTLTexture> clean;
+    static id<MTLTexture> clean_pool[4];
+    static int clean_next;
     MTLTextureUsage u = req | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    if (!clean || clean.width != w || clean.height != h || clean.pixelFormat != t.pixelFormat || (clean.usage & u) != u) {
+    id<MTLTexture> clean = nil;
+    for (int i = 0; i < 4; i++) {
+        id<MTLTexture> c = clean_pool[i];
+        if (c && c.width == w && c.height == h && c.pixelFormat == t.pixelFormat && (c.usage & u) == u) {
+            clean = c; break;
+        }
+    }
+    if (!clean) {
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat width:w height:h mipmapped:NO];
         td.usage = u; td.storageMode = MTLStorageModePrivate;
         clean = [dev() newTextureWithDescriptor:td];
+        clean_pool[clean_next] = clean;
+        clean_next = (clean_next + 1) & 3;
     }
     id<MTLComputeCommandEncoder> ce = [rn_cmd() computeCommandEncoder];
     [ce setComputePipelineState:pipe];
@@ -1645,8 +1732,20 @@ static int mfx_upscale(RnShader *sh) {
     float f[32]; memcpy(f, cb, sizeof f);
     float jx = f[16], jy = f[17];
     mfx_jitter[0] = jx; mfx_jitter[1] = jy; mfx_tan_half_fov = f[26];
-    NSUInteger key[4] = { w, h, ow | (NSUInteger)color.pixelFormat << 32, oh | (NSUInteger)out.pixelFormat << 32 };     // (the formats too: the engine's change with its settings)
-    if (!mfx || memcmp(key, mfx_key, sizeof key)) {
+    NSUInteger key[6] = { w, h, ow, oh, (NSUInteger)color.pixelFormat | ((NSUInteger)out.pixelFormat << 32), (NSUInteger)mfx_depth.pixelFormat | ((NSUInteger)mfx_motion.pixelFormat << 32) };     // (the formats too: the engine's change with its settings)
+    int slot = -1;
+    for (int i = 0; i < MFX_CACHE; i++) {
+        if (mfx_cache[i].scaler && memcmp(key, mfx_cache[i].key, sizeof key) == 0) { slot = i; break; }
+    }
+    if (slot >= 0) {
+        if (slot != mfx_active) { mfx_reset = 1; mfx_active = slot; }
+        mfx_cache[slot].lru = ++mfx_lru_seq;
+    } else {
+        slot = 0;
+        for (int i = 0; i < MFX_CACHE; i++) {
+            if (!mfx_cache[i].scaler) { slot = i; break; }
+            if (mfx_cache[i].lru < mfx_cache[slot].lru) slot = i;
+        }
         MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
         d.colorTextureFormat = color.pixelFormat; d.depthTextureFormat = mfx_depth.pixelFormat; d.motionTextureFormat = mfx_motion.pixelFormat; d.outputTextureFormat = out.pixelFormat;
         d.inputWidth = w; d.inputHeight = h; d.outputWidth = ow; d.outputHeight = oh;
@@ -1654,9 +1753,9 @@ static int mfx_upscale(RnShader *sh) {
         // dark interiors, causing FP16 overflow and bright white edge/specular artifacts.
         const char *ae = getenv("RT_RN_MFX_AUTO_EXPOSURE");
         d.autoExposureEnabled = (ae && atoi(ae)) ? YES : NO;
-        mfx = [d newTemporalScalerWithDevice:dev()]; memcpy(mfx_key, key, sizeof key); mfx_reset = 1; mfx_tmp = nil;
-        RN_LOG("MetalFX temporal scaler %lux%lu -> %lux%lu: %s (colour t%u %lux%lu fmt %lu, out u%u %lux%lu fmt %lu, depth %lux%lu fmt %lu, motion %lux%lu fmt %lu; jitter %g,%g)\n",
-               (unsigned long)w, (unsigned long)h, (unsigned long)ow, (unsigned long)oh, mfx ? "made" : "refused",
+        id<MTLFXTemporalScaler> sc = [d newTemporalScalerWithDevice:dev()];
+        RN_LOG("MetalFX temporal scaler [slot %d] %lux%lu -> %lux%lu: %s (colour t%u %lux%lu fmt %lu, out u%u %lux%lu fmt %lu, depth %lux%lu fmt %lu, motion %lux%lu fmt %lu; jitter %g,%g)\n",
+               slot, (unsigned long)w, (unsigned long)h, (unsigned long)ow, (unsigned long)oh, sc ? "made" : "refused",
                color_slot, (unsigned long)color.width, (unsigned long)color.height, (unsigned long)color.pixelFormat,
                out_slot, (unsigned long)out.width, (unsigned long)out.height, (unsigned long)out.pixelFormat,
                (unsigned long)mfx_depth.width, (unsigned long)mfx_depth.height, (unsigned long)mfx_depth.pixelFormat,
@@ -1667,14 +1766,21 @@ static int mfx_upscale(RnShader *sh) {
                  (unsigned long)(u1 ? u1.width : 0), (unsigned long)(u1 ? u1.height : 0), (unsigned long)(u1 ? u1.pixelFormat : 0)); }
         static int bindings_logged;
         if (!bindings_logged++) for (int i = 0; i < dump_ncs; i++) RN_LOG("  accumulate binding %c%u: %lux%lu fmt %lu\n", dump_cs[i].write ? 'u' : 't', dump_cs[i].slot, (unsigned long)dump_cs[i].t.width, (unsigned long)dump_cs[i].t.height, (unsigned long)dump_cs[i].t.pixelFormat);
-        if (!mfx) { mfx_key[0] = 0; mfx_fail("the scaler was refused"); return 0; }
+        if (!sc) { mfx_fail("the scaler was refused"); return 0; }
+        mfx_cache[slot].scaler = sc;
+        mfx_cache[slot].tmp = nil;
+        memcpy(mfx_cache[slot].key, key, sizeof key);
+        mfx_cache[slot].lru = ++mfx_lru_seq;
+        mfx_active = slot;
+        mfx_reset = 1;
     }
+    id<MTLFXTemporalScaler> mfx = mfx_cache[slot].scaler;
     int need_sanitize_out = mfx_is_hdr_color_fmt(out.pixelFormat) && (out.usage & MTLTextureUsageShaderWrite);
     id<MTLTexture> target = out;
     if (need_sanitize_out || (out.usage & mfx.outputTextureUsage) != mfx.outputTextureUsage || out.width != ow || out.height != oh) {     // intermediate target so MetalFX output can be sanitized (or when out is incompatible/larger)
-        if (!mfx_tmp) { MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out.pixelFormat width:ow height:oh mipmapped:NO];
-            td.usage = mfx.outputTextureUsage | MTLTextureUsageShaderRead; td.storageMode = MTLStorageModePrivate; mfx_tmp = [dev() newTextureWithDescriptor:td]; }
-        target = mfx_tmp;
+        if (!mfx_cache[slot].tmp) { MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out.pixelFormat width:ow height:oh mipmapped:NO];
+            td.usage = mfx.outputTextureUsage | MTLTextureUsageShaderRead; td.storageMode = MTLStorageModePrivate; mfx_cache[slot].tmp = [dev() newTextureWithDescriptor:td]; }
+        target = mfx_cache[slot].tmp;
     }
     // RT_RN_MFX_JITTER="x,y" and RT_RN_MFX_MOTION="x,y": factors, to try the conventions; RT_RN_MFX_CYCLE=seconds goes through the four jitter signs
     static float js[2] = { 0, 0 }, ms[2]; static double cycle = -1, t0;
@@ -1791,7 +1897,7 @@ static int mfx_dispatch(RnRes *cs, RnShader *sh) {
                 return mfx_upscale(sh);
             }
             // Once MetalFX temporal scaler is active, skip FSR 3.1's private history/luma/reactivity passes between prepare and accumulate
-            if (mfx && !has_color_uav) {
+            if (mfx_active >= 0 && !has_color_uav) {
                 static char skipped[16][13]; static int nskipped_fsr;
                 int k = 0; while (k < nskipped_fsr && strncmp(skipped[k], cs->name, 12)) k++;
                 if (k == nskipped_fsr && nskipped_fsr < 16) { snprintf(skipped[nskipped_fsr++], 13, "%.12s", cs->name); RN_LOG("MetalFX: skipping unused FSR3 pass %.12s\n", cs->name); }
@@ -1838,7 +1944,7 @@ static void ctx_DispatchComputeShader(CPU *c) {
     }
     if (hud_split()) end_pass();      // an encoder for each, for the HUD's times by label
     if (prof > 0) { char nm[64]; snprintf(nm, sizeof nm, "dispatch %.12s %ux%ux%u", cs->name, x * sh->tg[0], y * sh->tg[1], z * sh->tg[2]); prof_cut(nm); }
-    else if (X.cb && !pass_open && cb_ops >= 96) rn_cmd_commit(nil, 0);
+    else if (X.cb && !pass_open && cb_ops >= 256) rn_cmd_commit(nil, 0);
 }
 // void RHIDispatchIndirectComputeShader(FRHIBuffer *ArgumentBuffer, uint32 ArgumentOffset)
 static void ctx_DispatchIndirectComputeShader(CPU *c) {
@@ -1859,7 +1965,7 @@ static void ctx_DispatchIndirectComputeShader(CPU *c) {
     dump_compute(sh);
     if (hud_split()) end_pass();
     if (prof > 0) { char nm[64]; snprintf(nm, sizeof nm, "dispatch (indirect) %.12s", cs->name); prof_cut(nm); }
-    else if (X.cb && !pass_open && cb_ops >= 96) rn_cmd_commit(nil, 0);
+    else if (X.cb && !pass_open && cb_ops >= 256) rn_cmd_commit(nil, 0);
 }
 
 // ---- clears and copies ----
@@ -1898,10 +2004,12 @@ static void clear_uav(uint64_t uav, double v[4], const uint32_t raw[4]) {
             [blit fillBuffer:mb range:NSMakeRange(at, len) value:el[0]];
             [blit endEncoding];
         } else {        // a pattern: written to a buffer of its own and copied, in step with the commands around it
-            id<MTLBuffer> src = [dev() newBufferWithLength:len options:MTLResourceStorageModeShared]; rn_track((__bridge void *)src, 4);
+            uint32_t cap = 0;
+            void *sp = rn_buf_pool_alloc(len <= UINT32_MAX ? (uint32_t)len : UINT32_MAX, &cap);
+            id<MTLBuffer> src = (__bridge id<MTLBuffer>)sp;
             uint8_t *p = src.contents; for (NSUInteger i = 0; i + eb <= len; i += eb) memcpy(p + i, el, eb);
             rn_blit_buffer(src, 0, mb, at, len);
-            rn_release_later((void *)CFBridgingRetain(src));
+            rn_buf_pool_release(sp, cap);
             npattern++;
         }
         nclears++;
@@ -1939,7 +2047,13 @@ static void ctx_CopyTexture(CPU *c) {
             NSUInteger tw = MIN(bw * dbx, dw - MIN(dx, dw)), th = MIN(bh * dby, dh - MIN(dy, dh));
             { static int n; if (++n <= 4 || n == 1000) RN_LOG("copy %d of blocks into a compressed texture: %lux%lu of %lux%lu format %u at %lu,%lu -> %lux%lu format %u at %lu,%lu\n", n, (unsigned long)bw, (unsigned long)bh, (unsigned long)sw, (unsigned long)shh, sr->format, (unsigned long)sx, (unsigned long)sy, (unsigned long)dw, (unsigned long)dh, dr->format, (unsigned long)dx, (unsigned long)dy); }
             if (sx + bw > sw || sy + bh > shh || dx >= dw || dy >= dh || !tw || !th) continue;
-            id<MTLBuffer> tmp = [dev() newBufferWithLength:bw * bh * sbytes options:MTLResourceStorageModePrivate]; rn_track((__bridge void *)tmp, 4);
+            static id<MTLBuffer> rvt_tmp;
+            size_t need = bw * bh * sbytes;
+            if (!rvt_tmp || rvt_tmp.length < need) {
+                rvt_tmp = [dev() newBufferWithLength:need options:MTLResourceStorageModePrivate];
+                rn_track((__bridge void *)rvt_tmp, 4);
+            }
+            id<MTLBuffer> tmp = rvt_tmp;
             for (uint32_t i = 0; i < (nsl ? nsl : 1); i++) {
                 if (ss + i >= sslices || dsl + i >= dslices) break;
                 [blit copyFromTexture:st sourceSlice:ss + i sourceLevel:sm + m sourceOrigin:MTLOriginMake(sx, sy, 0) sourceSize:MTLSizeMake(bw, bh, 1)

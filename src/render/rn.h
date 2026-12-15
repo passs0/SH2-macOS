@@ -94,7 +94,7 @@ void rn_shader_build(void);
 void rn_state_build(void);
 void rn_pipeline_build(void);
 void rn_release_later(void *obj);       // releases a retained Metal object once the GPU has run what may use it
-uint64_t rn_cmd_seq(void); int rn_cmd_done(uint64_t seq); int rn_cmd_wait(uint64_t seq);   // rn_draw.m
+uint64_t rn_cmd_seq(void); uint64_t rn_cmd_retire_seq(void); int rn_cmd_done(uint64_t seq); int rn_cmd_wait(uint64_t seq);   // rn_draw.m
 void rn_cvar_build(void);        // rn_cvar.c: console variables the port sets
 void rn_readback_build(void);    // rn_readback.m: staging buffers
 void rn_readback_stats(uint64_t s[2]);
@@ -106,9 +106,16 @@ void rn_blit_buffer(id<MTLBuffer> from, uint64_t from_offset, id<MTLBuffer> to, 
 #endif
 void rn_uniform_build(void);     // rn_uniform.m: uniform buffers and views
 void rn_uniform_stats(uint64_t s[4]);
+void *rn_buf_pool_alloc(uint32_t size, uint32_t *out_cap);     // shared buffer pool (256 B .. 256 KB)
+void rn_buf_pool_release(void *obj, uint32_t cap);
+void *rn_buf_exact_alloc(uint64_t size);                       // exact-size recycled RN_RES_BUFFER (<= 4 MB)
+void rn_buf_exact_release(void *obj, uint64_t size);
+void rn_uniform_release(void *obj, uint32_t cap);
+void rn_uniform_drain(void);
+void rn_readback_texture_private(void *tex, unsigned level, unsigned slice, uint32_t pitch, uint32_t rows, uint32_t w, uint32_t h, uint32_t d, void *dst);
 unsigned rn_static_slot(uint32_t layout_hash);   // the static slot of a uniform buffer layout, 255 if it has none (or none was made yet)
 void rn_keep_until_frame_end(void *obj);   // rn_draw.m: takes over a retained Metal object that encoded draws may still read
-typedef struct RnUB { uint64_t layout; uint32_t nres, static_slot; uint64_t res[]; } RnUB;     // a uniform buffer's resource table: engine objects
+typedef struct RnUB { uint64_t layout; uint32_t nres, static_slot, cap; uint64_t res[]; } RnUB;     // a uniform buffer's resource table: engine objects
 typedef struct RnBufferView { uint64_t buffer; uint32_t offset, format; void *typed; } RnBufferView;   // typed: its texture-buffer view, retained
 void rn_draw_build(void);        // rn_draw.m: the command context's passes, state and draws
 void rn_shader_stats(uint64_t s[4]);      // converted, loaded from the cache, failed, skipped
@@ -142,6 +149,7 @@ unsigned rn_metal_format(unsigned engine_format, int srgb);   // rn_texture.m: M
 void rn_pipeline_stats(uint64_t s[6]);
 double rn_pipeline_seconds(void);
 extern _Atomic uint64_t rn_slot_calls[256];   // calls of FDynamicRHI slots (those still on the Null RHI, and shader creation)
+extern _Atomic uint64_t rn_rhi_ticks;         // time spent in FDynamicRHI Metal natives (rn_rhi.c)
 void rn_buffer_stats(uint64_t *count, uint64_t *size);
 void rn_texture_stats(uint64_t *count, uint64_t *size);
 

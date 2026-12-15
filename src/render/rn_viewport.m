@@ -258,7 +258,7 @@ int rn_metalfx_frame(void **depth, void **motion, float jitter[2], float *tan_ha
 #if RN_FG
 static id<MTLFXFrameInterpolator> fg API_AVAILABLE(macos(26.0));
 #endif
-static id<MTLTexture> fg_prev, fg_out, fg_cur, fg_scene, fg_mix; static NSUInteger fg_key[6]; static uint64_t fg_stamp; static double fg_time; static int fg_have, fg_scene_have;
+static id<MTLTexture> fg_prev, fg_out, fg_cur, fg_scene, fg_mix; static NSUInteger fg_key[6]; static uint64_t fg_stamp; static double fg_time; static int fg_have, fg_scene_have, fg_need_reset = 1;
 static id<MTLComputePipelineState> fg_pipe;
 // The interface. The engine draws the frame to the back buffer, then the interface over it in passes named Slate...:
 // the back buffer as it is when the first of them begins is the frame without interface, and that is what is
@@ -303,7 +303,7 @@ static id<MTLTexture> framegen26(id<MTLTexture> src, double *dt) API_AVAILABLE(m
     id<MTLDevice> dev = (__bridge id<MTLDevice>)rn_gpu.mtl;
     NSUInteger key[6] = { depth.width, depth.height, src.width, src.height, src.pixelFormat, depth.pixelFormat };
     if (!fg || memcmp(key, fg_key, sizeof key)) {
-        memcpy(fg_key, key, sizeof key); fg_have = 0; fg = nil; fg_scene = nil;
+        memcpy(fg_key, key, sizeof key); fg_have = 0; fg_need_reset = 1; fg = nil; fg_scene = nil;
         if (![MTLFXFrameInterpolatorDescriptor supportsDevice:dev]) { static int once; if (!once++) RN_LOG("MetalFX frame generation: not supported by this GPU\n"); return nil; }
         MTLFXFrameInterpolatorDescriptor *d = [MTLFXFrameInterpolatorDescriptor new];
         d.colorTextureFormat = src.pixelFormat; d.outputTextureFormat = src.pixelFormat; d.depthTextureFormat = depth.pixelFormat; d.motionTextureFormat = motion.pixelFormat;
@@ -314,7 +314,7 @@ static id<MTLTexture> framegen26(id<MTLTexture> src, double *dt) API_AVAILABLE(m
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width height:src.height mipmapped:NO];
         td.storageMode = MTLStorageModePrivate;
         td.usage = fg.colorTextureUsage | MTLTextureUsageShaderRead; fg_prev = [dev newTextureWithDescriptor:td]; fg_cur = [dev newTextureWithDescriptor:td]; fg_scene = [dev newTextureWithDescriptor:td];
-        td.usage = fg.outputTextureUsage | MTLTextureUsageShaderRead; fg_out = [dev newTextureWithDescriptor:td];
+        td.usage = fg.outputTextureUsage | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget; fg_out = [dev newTextureWithDescriptor:td];
         td.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead; fg_mix = [dev newTextureWithDescriptor:td];
         return nil;     // the frame without interface is kept from the next frame on
     }
@@ -324,13 +324,13 @@ static id<MTLTexture> framegen26(id<MTLTexture> src, double *dt) API_AVAILABLE(m
     id<MTLTexture> scene = scene_have ? fg_scene : src;             // (no interface pass seen: the finished frame)
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder]; [blit copyFromTexture:scene toTexture:fg_cur]; [blit endEncoding];
     int had = fg_have; fg_have = 1;
-    if (!had || *dt > 0.5) return nil;
+    if (!had || *dt > 0.5) { fg_need_reset = 1; return nil; }
     fg.colorTexture = fg_cur; fg.prevColorTexture = fg_prev; fg.depthTexture = depth; fg.motionTexture = motion; fg.outputTexture = fg_out;
     fg.motionVectorScaleX = depth.width; fg.motionVectorScaleY = depth.height;
     fg.jitterOffsetX = jit[0]; fg.jitterOffsetY = jit[1];
     fg.deltaTime = (float)*dt; fg.nearPlane = 10; fg.farPlane = 1e7f; fg.depthReversed = YES;
     fg.fieldOfView = tan_half > 0.05f && tan_half < 5 ? 2 * atanf(tan_half) * 57.29578f : 50; fg.aspectRatio = (float)src.width / src.height;
-    fg.shouldResetHistory = NO;
+    fg.shouldResetHistory = fg_need_reset != 0; fg_need_reset = 0;
     [fg encodeToCommandBuffer:cb];
     if (!scene_have || !mix_pipeline(dev)) return fg_out;
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
@@ -374,15 +374,17 @@ static void hitch_top(double secs, char *out, size_t n) {
 }
 extern uint64_t rn_native_ticks;
 static void hitch_note(CPU *c) {
-    static uint64_t nt0; static mach_timebase_info_data_t tbi; if (!tbi.denom) mach_timebase_info(&tbi);
+    static uint64_t nt0, rt0; static mach_timebase_info_data_t tbi; if (!tbi.denom) mach_timebase_info(&tbi);
     double nat = (double)(rn_native_ticks - nt0) * tbi.numer / tbi.denom / 1e6; nt0 = rn_native_ticks;
+    uint64_t rt_now = rn_rhi_ticks;
+    double rhi_nat = (double)(rt_now - rt0) * tbi.numer / tbi.denom / 1e6; rt0 = rt_now;
     static int started; if (!started && getenv("RT_RN_HITCH_PROFILE")) { started = 1; pthread_t t; pthread_create(&t, NULL, hitch_sampler, NULL); pthread_detach(t); }
     hitch_cpu = c;
     static double last, ms0; static uint64_t sh0, gp0, cp0, tx0, st0, n; double ms = rn_pipeline_seconds() * 1e3;
     double now = CACurrentMediaTime(), dt = last ? now - last : 0; last = now;
     uint64_t sh[4], ps[6], nt, tb, stt[3]; rn_shader_stats(sh); rn_pipeline_stats(ps); rn_texture_stats(&nt, &tb);
     { extern void rn_texture_streaming_stats(uint64_t s[3]); rn_texture_streaming_stats(stt); }
-    if (n++ > 600 && dt > 0.09) { static int logged; char hot[400]; hitch_top(dt, hot, sizeof hot); if (logged++ < 400) RN_LOG("hot:%s\nhitch %.0f ms (%.0f ms in our natives, %.0f ms of it making pipelines): +%llu shaders converted, +%llu graphics and +%llu compute pipelines, %+lld textures, +%llu streamed in\n", hot, dt * 1e3, nat, ms - ms0,
+    if (n++ > 600 && dt > 0.09) { static int logged; char hot[400]; hitch_top(dt, hot, sizeof hot); if (logged++ < 400) RN_LOG("hot:%s\nhitch %.0f ms (%.0f ms ctx + %.0f ms rhi natives, %.0f ms of it making pipelines): +%llu shaders converted, +%llu graphics and +%llu compute pipelines, %+lld textures, +%llu streamed in\n", hot, dt * 1e3, nat, rhi_nat, ms - ms0,
         (unsigned long long)(sh[0] - sh0), (unsigned long long)(ps[0] - gp0), (unsigned long long)(ps[3] - cp0), (long long)nt - (long long)tx0, (unsigned long long)(stt[0] - st0)); }
     sh0 = sh[0]; gp0 = ps[0]; cp0 = ps[3]; tx0 = nt; st0 = stt[0]; ms0 = ms;
 }
@@ -407,40 +409,57 @@ static void ctx_EndDrawingViewport(CPU *c) {
             int sync = force >= 0 ? force : (int)(A3 & 1);
             if (sync != was) { ((__bridge CAMetalLayer *)layer).displaySyncEnabled = sync; was = sync; RN_LOG("presents %s the display's refresh\n", sync ? "wait for" : "do not wait for"); }
         }
-        id<CAMetalDrawable> d = layer && (A2 & 1) ? [(__bridge CAMetalLayer *)layer nextDrawable] : nil;
+        static dispatch_semaphore_t frame_sem; static int max_inflight = -1;
+        if (max_inflight < 0) {
+            const char *e = getenv("RT_RN_MAX_INFLIGHT");
+            max_inflight = e ? atoi(e) : 2;
+            if (max_inflight > 0) frame_sem = dispatch_semaphore_create(max_inflight);
+        }
+        int paced = 0;
+        if (frame_sem && layer && (A2 & 1)) { dispatch_semaphore_wait(frame_sem, DISPATCH_TIME_FOREVER); paced = 1; }
+        CAMetalLayer *ml = layer ? (__bridge CAMetalLayer *)layer : nil;
+        int can_present = ml && (A2 & 1) && src && src.pixelFormat == ml.pixelFormat
+                       && src.width == (NSUInteger)ml.drawableSize.width && src.height == (NSUInteger)ml.drawableSize.height;
+        id<CAMetalDrawable> d = nil;
         // RT_RN_SHOT_EVERY=seconds: by time instead (prefix_<seconds since the first present>.tga)
         static double every = -1, first, last; static uint64_t shot_name;
         if (every < 0) { const char *e = getenv("RT_RN_SHOT_EVERY"); every = e ? atof(e) : 0; first = last = CACurrentMediaTime(); }
         static double from = -1; if (from < 0) { const char *e = getenv("RT_RN_SHOT_FROM"); from = e ? atof(e) : 0; }    // RT_RN_SHOT_FROM=seconds: none before
         int want_shot = src && getenv("RT_RN_SHOT") && (every > 0 ? CACurrentMediaTime() - last >= every && CACurrentMediaTime() - first >= from : n == 300 || n == 900 || n == 1800);
         if (want_shot && every > 0) { last = CACurrentMediaTime(); shot_name = every < 1 ? (uint64_t)((last - first) * 1000) : (uint64_t)(last - first); }   // (milliseconds when more often than a second)
-        if (d && src && src.pixelFormat == d.texture.pixelFormat && src.width == d.texture.width && src.height == d.texture.height) {
+        if (can_present) {
             rn_cmd_commit(nil, 0);      // ends the frame's last pass; the copy goes in a buffer of its own
             double dt = 0; id<MTLTexture> mid = framegen(src, &dt);
-            if (mid) {      // d shows the picture between; this frame's goes to a drawable of its own, shown half a frame time after
-                // (d is handed over before the second is asked for: a layer has three drawables, and with last
-                // frame's two still on their way a second one held here was waited for until the wait gave up, a second)
-                id<MTLBlitCommandEncoder> blit = [rn_cmd() blitCommandEncoder];
-                [blit copyFromTexture:mid toTexture:d.texture]; [blit endEncoding];
-                [rn_cmd() presentDrawable:d]; rn_cmd_commit(nil, 0);
-                id<CAMetalDrawable> d2 = [(__bridge CAMetalLayer *)layer nextDrawable];
-                if (d2) {
-                    blit = [rn_cmd() blitCommandEncoder]; [blit copyFromTexture:src toTexture:d2.texture]; [blit endEncoding];
-                    [rn_cmd() presentDrawable:d2 afterMinimumDuration:dt / 2];
-                } else { static int once; if (!once++) RN_LOG("MetalFX frame generation: no second drawable for a frame\n"); }
-                d = nil; presented = 1; fg_shown++;
+            d = [ml nextDrawable];
+            if (d && src.pixelFormat == d.texture.pixelFormat && src.width == d.texture.width && src.height == d.texture.height) {
+                if (mid) {      // d shows the picture between; this frame's goes to a drawable of its own, shown half a frame time after
+                    // (d is handed over before the second is asked for: a layer has three drawables, and with last
+                    // frame's two still on their way a second one held here was waited for until the wait gave up, a second)
+                    id<MTLBlitCommandEncoder> blit = [rn_cmd() blitCommandEncoder];
+                    [blit copyFromTexture:mid toTexture:d.texture]; [blit endEncoding];
+                    [rn_cmd() presentDrawable:d]; rn_cmd_commit(nil, 0);
+                    id<CAMetalDrawable> d2 = [ml nextDrawable];
+                    if (d2) {
+                        blit = [rn_cmd() blitCommandEncoder]; [blit copyFromTexture:src toTexture:d2.texture]; [blit endEncoding];
+                        double half = dt * 0.5;
+                        if (half < 0.0) half = 0.0;
+                        if (half > 0.033) half = 0.033;
+                        [rn_cmd() presentDrawable:d2 afterMinimumDuration:half];
+                    } else { static int once; if (!once++) RN_LOG("MetalFX frame generation: no second drawable for a frame\n"); }
+                    d = nil; presented = 1; fg_shown++;
+                } else {
+                    id<MTLBlitCommandEncoder> blit = [rn_cmd() blitCommandEncoder];
+                    [blit copyFromTexture:src toTexture:d.texture];
+                    [blit endEncoding];
+                }
             }
-            if (!mid) {
-            id<MTLBlitCommandEncoder> blit = [rn_cmd() blitCommandEncoder];
-            [blit copyFromTexture:src toTexture:d.texture];
-            [blit endEncoding];
-            }
-        } else if (d) {
-            static int once; if (!once++ && src) RN_LOG("the back buffer (%lux%lu, Metal format %lu) does not match the drawable (%lux%lu, %lu): not shown\n",
-                (unsigned long)src.width, (unsigned long)src.height, (unsigned long)src.pixelFormat, (unsigned long)d.texture.width,
-                (unsigned long)d.texture.height, (unsigned long)d.texture.pixelFormat);
+        } else if (ml && (A2 & 1) && src) {
+            static int once; if (!once++) RN_LOG("the back buffer (%lux%lu, Metal format %lu) does not match the drawable (%.0fx%.0f, %lu): not shown\n",
+                (unsigned long)src.width, (unsigned long)src.height, (unsigned long)src.pixelFormat, ml.drawableSize.width,
+                ml.drawableSize.height, (unsigned long)ml.pixelFormat);
         }
-        rn_cmd();
+        id<MTLCommandBuffer> final_cb = rn_cmd();
+        if (paced) [final_cb addCompletedHandler:^(id<MTLCommandBuffer> b) { (void)b; dispatch_semaphore_signal(frame_sem); }];
         rn_cmd_commit(d, want_shot);
         if (want_shot) shot(src, every > 0 ? shot_name : n);
         if (fg_on && n % 600 == 0) RN_LOG("MetalFX frame generation: %llu pictures made between frames so far\n", (unsigned long long)fg_shown);

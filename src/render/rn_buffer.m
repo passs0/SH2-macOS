@@ -11,20 +11,28 @@ enum { BUF_SIZE = 0x20, BUF_STRIDE = 0x24, BUF_USAGE = 0x28 };
 static _Atomic uint64_t nbuffers, bytes, nrenamed, renamed_bytes;
 #include <pthread.h>
 enum { PEND = 64 };
-static struct { RnRes *r; void *staging; uint32_t offset, size; } pend[PEND];      // write locks that end in a copy (rhi_LockBuffer)
+static struct { RnRes *r; void *staging; uint32_t offset, size, st_cap; } pend[PEND];      // write locks that end in a copy (rhi_LockBuffer)
 static pthread_mutex_t pend_mu = PTHREAD_MUTEX_INITIALIZER;
 int rn_on_encoding_thread(void);
-typedef struct { uint64_t magic; void *st, *to; uint32_t offset, size; } Token;      // a copy waiting in a command list
+typedef struct { uint64_t magic; void *st, *to; uint32_t offset, size, st_cap; } Token;      // a copy waiting in a command list
 #define TOKEN_MAGIC 0x59504f4346554252ull
 int rn_buffer_token(uint64_t g); uint64_t rn_null_slot(int slot);
 static int ordered_on(void) { static int on = -1; if (on < 0) on = !getenv("RT_RN_NO_ORDERED_LOCKS"); return on; }
 static _Atomic uint64_t lock_stat[5], reads;     // write locks: of part of a buffer (renamed), copies in from another thread, first writes in place, other modes in place, copied in at the unlock
 
 void rn_res_release(RnRes *r) {
-    if (r->kind == RN_RES_BUFFER) { nbuffers--; bytes -= r->size; }
+    if (r->kind == RN_RES_BUFFER) {
+        if (r->obj) { rn_buf_exact_release(r->obj, r->size); r->obj = NULL; }
+        nbuffers--; bytes -= r->size;
+    }
     if (r->kind == RN_RES_TEXTURE) rn_texture_released(r);
     if (r->kind == RN_RES_SRV_BUFFER || r->kind == RN_RES_UAV_BUFFER) { RnBufferView *v = r->data; if (v && v->typed) rn_release_later(v->typed); }
     if (r->kind == RN_RES_PIPELINE && r->data) free(((RnPipeline *)r->data)->geo);
+    if (r->kind == RN_RES_UNIFORM && r->obj) {
+        uint32_t cap = r->data ? ((RnUB *)r->data)->cap : 0;
+        rn_uniform_release(r->obj, cap);
+        r->obj = NULL;
+    }
     if (r->kind >= RN_RES_SHADER) free(r->data);
     free(r->srt); free(r->dxil);
     if (r->obj) rn_release_later(r->obj);
@@ -73,19 +81,22 @@ static void rhi_LockBuffer(CPU *c) {
         for (int i = 0; i < k; i++) if (seen[i][0] == u && seen[i][1] == r->size) known = 1;
         if (!known && n < 16) { int i = n++; if (i < 16) { seen[i][0] = u; seen[i][1] = (uint32_t)r->size; RN_LOG("buffer read lock: usage %x, %llu bytes, %u at %u, written by a lock before: %u\n", u, (unsigned long long)r->size, size, offset, r->width); } } }
     if (mode == 1 && used && r->obj && (offset || size < r->size) && size && !(rd32(A2 + BUF_USAGE) & 6) && ordered_on()) {
-        id<MTLBuffer> st = [(__bridge id<MTLDevice>)rn_gpu.mtl newBufferWithLength:size options:MTLResourceStorageModeShared];
-        rn_track((__bridge void *)st, 4);
+        uint32_t st_cap = 0;
+        void *stp = rn_buf_pool_alloc(size, &st_cap);
+        id<MTLBuffer> st = (__bridge id<MTLBuffer>)stp;
         pthread_mutex_lock(&pend_mu);
         int i = 0; while (i < PEND && pend[i].r) i++;
-        if (i < PEND) { pend[i].r = r; pend[i].staging = (void *)CFBridgingRetain(st); pend[i].offset = offset; pend[i].size = size; }
+        if (i < PEND) { pend[i].r = r; pend[i].staging = stp; pend[i].offset = offset; pend[i].size = size; pend[i].st_cap = st_cap; }
         pthread_mutex_unlock(&pend_mu);
         if (i < PEND) { lock_stat[4]++; RET(G(st.contents)); return; }
+        rn_buf_pool_release(stp, st_cap);
     }
     if (mode == 1 && used && r->obj) {      // RLM_WriteOnly
-        id<MTLBuffer> b = [(__bridge id<MTLDevice>)rn_gpu.mtl newBufferWithLength:r->size options:MTLResourceStorageModeShared];
-        rn_track((__bridge void *)b, 6);
+        void *reused = rn_buf_exact_alloc(r->size);
+        id<MTLBuffer> b = reused ? CFBridgingRelease(reused) : [(__bridge id<MTLDevice>)rn_gpu.mtl newBufferWithLength:r->size options:MTLResourceStorageModeShared];
+        if (!reused) rn_track((__bridge void *)b, 6);
         if (offset || size < r->size) memcpy(b.contents, r->data, r->size);     // the rest of it stays as it was
-        rn_release_later(r->obj);
+        rn_buf_exact_release(r->obj, r->size);
         r->obj = (void *)CFBridgingRetain(b); r->data = b.contents;
         nrenamed++; renamed_bytes += r->size;
         if (offset || size < r->size) { lock_stat[0]++; uint32_t u = rd32(A2 + BUF_USAGE);
@@ -105,9 +116,9 @@ static void copy_command(CPU *c) { rn_buffer_token(rd64(A0 + 0x10)); }
 static void unlock(CPU *c, int bottom) {
     RnRes *r = rn_res_find(A2);
     if (!r) return;
-    void *st = NULL; uint32_t offset = 0, size = 0;
+    void *st = NULL; uint32_t offset = 0, size = 0, st_cap = 0;
     pthread_mutex_lock(&pend_mu);
-    for (int i = 0; i < PEND; i++) if (pend[i].r == r) { st = pend[i].staging; offset = pend[i].offset; size = pend[i].size; pend[i].r = NULL; break; }
+    for (int i = 0; i < PEND; i++) if (pend[i].r == r) { st = pend[i].staging; offset = pend[i].offset; size = pend[i].size; st_cap = pend[i].st_cap; pend[i].r = NULL; break; }
     pthread_mutex_unlock(&pend_mu);
     if (!st) return;
     // The copy belongs where this unlock is in the order of the engine's commands, and that is not now: worker
@@ -116,7 +127,7 @@ static void unlock(CPU *c, int bottom) {
     // (rn_buffer_token).
     Token *t = calloc(1, sizeof *t);
     t->magic = TOKEN_MAGIC; t->st = st; t->to = r->obj && r->kind == RN_RES_BUFFER && (uint64_t)offset + size <= r->size ? (void *)CFRetain(r->obj) : NULL;
-    t->offset = offset; t->size = size;
+    t->offset = offset; t->size = size; t->st_cap = st_cap;
     if (bottom) { rn_buffer_token(G(t)); return; }       // UnlockBuffer_BottomOfPipe: this is the place
     if (!rn_on_encoding_thread()) lock_stat[1]++;
     // FRHICommandListBase (as FDynamicRHI::RHIEndRenderQuery_TopOfPipe adds its command): commands come
@@ -150,7 +161,7 @@ int rn_buffer_token(uint64_t g) {
     if (!t || t->magic != TOKEN_MAGIC) return 0;
     t->magic = 0;
     if (t->to) { rn_blit_buffer((__bridge id<MTLBuffer>)t->st, 0, (__bridge id<MTLBuffer>)t->to, t->offset, t->size); CFRelease(t->to); }
-    CFRelease(t->st);      // (the command buffer holds both until the copy has run)
+    rn_buf_pool_release(t->st, t->st_cap);      // recycled once the command buffer has run
     free(t);
     return 1;
 }

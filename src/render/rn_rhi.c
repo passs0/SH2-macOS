@@ -3,7 +3,9 @@
 // makes arrives in the table below: a native where one is written, otherwise a trap that names the slot. One run
 // therefore lists, in the order the engine reaches them, the parts of the RHI still to write (rhi_slots.h has the
 // D3D12 RHI's implementation of each slot to read; Unreal's own MetalRHI is the model for the Metal side).
+#include <mach/mach_time.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include "rn.h"
 #include <stdlib.h>
 
@@ -54,7 +56,8 @@ static void rhi_trap(CPU *c, int slot, const char *name) { rn_slot_calls[slot]++
 // buffer renamed on a write lock stayed alive for good (9 GB in two and a half minutes of play).
 extern void *objc_autoreleasePoolPush(void); extern void objc_autoreleasePoolPop(void *);
 static gfn impl[256];
-#define X(slot, name, d3d12, d3d11) static void pooled_##slot(CPU *c) { void *p = objc_autoreleasePoolPush(); impl[slot](c); objc_autoreleasePoolPop(p); }
+_Atomic uint64_t rn_rhi_ticks;
+#define X(slot, name, d3d12, d3d11) static void pooled_##slot(CPU *c) { uint64_t t0 = mach_absolute_time(); void *p = objc_autoreleasePoolPush(); impl[slot](c); objc_autoreleasePoolPop(p); atomic_fetch_add_explicit(&rn_rhi_ticks, mach_absolute_time() - t0, memory_order_relaxed); }
 #include "rhi_slots.h"
 #undef X
 static const gfn pooled[] = {

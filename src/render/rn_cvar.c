@@ -172,11 +172,14 @@ static void metalfx(CPU *c) {
     enum { NW = sizeof wname / sizeof *wname };
     static uint64_t wvar[NW], sharp; static int wval[NW], wlooked, wlogged, idle; static uint64_t last_stamp;
     extern uint64_t rn_metalfx_stamp(void);
-    for (int i = 0; i < NW; i++) {
-        if (!wlooked) { wvar[i] = find(c, wname[i]); wval[i] = wvar[i] ? get_int(c, wvar[i]) : 0; continue; }
-        if (!wvar[i]) continue;
-        int v = get_int(c, wvar[i]);
-        if (v != wval[i]) { if (wlogged++ < 400) RN_LOG("console variable %s: %d -> %d\n", wname[i], wval[i], v); wval[i] = v; }
+    static unsigned wtick;
+    if (!wlooked || (++wtick % 30) == 0) {
+        for (int i = 0; i < NW; i++) {
+            if (!wlooked) { wvar[i] = find(c, wname[i]); wval[i] = wvar[i] ? get_int(c, wvar[i]) : 0; continue; }
+            if (!wvar[i]) continue;
+            int v = get_int(c, wvar[i]);
+            if (v != wval[i]) { if (wlogged++ < 400) RN_LOG("console variable %s: %d -> %d\n", wname[i], wval[i], v); wval[i] = v; }
+        }
     }
     if (!wlooked) sharp = find(c, "r.FidelityFX.FSR3.Sharpness");
     wlooked = 1;

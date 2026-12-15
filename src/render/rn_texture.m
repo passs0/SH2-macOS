@@ -7,7 +7,8 @@
 // FRHITextureDesc (0x38 bytes) and FRHITextureCreateDesc after it
 enum { TD_FLAGS = 0x00, TD_EXTENT = 0x20, TD_DEPTH = 0x28, TD_ARRAY = 0x2a, TD_MIPS = 0x2c, TD_SAMPLES_DIM = 0x2d, TD_FORMAT = 0x2e,
        TCD_NAME = 0x40, TCD_BULK = 0x48, TEX_DESC = 0x20 };
-enum { TEXF_RENDER_TARGET = 1 << 0, TEXF_RESOLVE_TARGET = 1 << 1, TEXF_DEPTH_STENCIL = 1 << 2, TEXF_SRGB = 1 << 4, TEXF_UAV = 1 << 17 };
+enum { TEXF_RENDER_TARGET = 1 << 0, TEXF_RESOLVE_TARGET = 1 << 1, TEXF_DEPTH_STENCIL = 1 << 2, TEXF_SRGB = 1 << 4,
+       TEXF_CPU_WRITABLE = 1 << 5, TEXF_UAV = 1 << 17, TEXF_PRESENTABLE = 1 << 18, TEXF_CPU_READBACK = 1 << 19 };
 enum { DIM_2D, DIM_2D_ARRAY, DIM_3D, DIM_CUBE, DIM_CUBE_ARRAY };
 // FPixelFormatInfo (0x30 bytes): GPixelFormats[EPixelFormat]
 #define GA_PIXEL_FORMATS 0x147e077e0ull
@@ -165,7 +166,18 @@ static void rhi_CreateTexture(CPU *c) {
         // InterlockedAdd and the like on a 32-bit integer UAV are Metal's texture atomics, which need the usage declared
         if ((flags & TEXF_UAV) && (pf == MTLPixelFormatR32Uint || pf == MTLPixelFormatR32Sint)) d.usage |= MTLTextureUsageShaderAtomic;
         BOOL depth_format = pf == MTLPixelFormatDepth32Float_Stencil8 || pf == MTLPixelFormatDepth16Unorm || pf == MTLPixelFormatX32_Stencil8;
-        d.storageMode = depth_format || samples > 1 ? MTLStorageModePrivate : MTLStorageModeShared;
+        static int force_shared = -1, want_shot = -1;
+        if (force_shared < 0) {
+            force_shared = getenv("RT_RN_SHARED_TARGETS") != NULL || getenv("RT_RN_DUMP_FRAME") != NULL || getenv("RT_RN_DUMP_CS") != NULL;
+            want_shot = getenv("RT_RN_SHOT") != NULL;
+        }
+        BOOL gpu_target = (flags & (TEXF_RENDER_TARGET | TEXF_RESOLVE_TARGET | TEXF_DEPTH_STENCIL | TEXF_UAV)) != 0;
+        BOOL cpu_needed = (flags & (TEXF_CPU_READBACK | TEXF_CPU_WRITABLE)) != 0
+                       || dim == DIM_3D
+                       || (pf == MTLPixelFormatR16Float && w <= 256 && h <= 256)   // Lumen OctahedralSolidAngleCS NaN fix (rn_draw.m)
+                       || (want_shot && (flags & TEXF_PRESENTABLE));               // RT_RN_SHOT backbuffer readback (rn_viewport.m)
+        d.storageMode = (depth_format || samples > 1 || (!force_shared && gpu_target && !cpu_needed))
+                      ? MTLStorageModePrivate : MTLStorageModeShared;
         t = [(__bridge id<MTLDevice>)rn_gpu.mtl newTextureWithDescriptor:d];
         rn_track((__bridge void *)t, 0);
         if (!t) RN_LOG("Metal refused a texture: %ux%ux%u, %u mips, format %u, dimension %u, flags %llx\n", w, h, depth, mips, format, dim,
@@ -288,6 +300,8 @@ static uint64_t lock(RnRes *r, unsigned level, unsigned slice, int mode, uint64_
             if (mode == 0 && t.storageMode == MTLStorageModeShared && m.bx == 1)
                 [t getBytes:r->locks[i].data bytesPerRow:m.pitch bytesPerImage:m.pitch * m.rows fromRegion:MTLRegionMake3D(0, 0, 0, m.w, m.h, m.d)
                   mipmapLevel:level slice:slice];
+            else if (mode == 0 && t.storageMode != MTLStorageModeShared && m.bx == 1)
+                rn_readback_texture_private((__bridge void *)t, level, slice, m.pitch, m.rows, m.w, m.h, m.d, r->locks[i].data);
             return G(r->locks[i].data);
         }
     RN_LOG("too many locks of one texture\n"); abort();

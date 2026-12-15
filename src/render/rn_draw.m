@@ -56,6 +56,7 @@ static __weak id<MTLCommandBuffer> cb_ring[64];       // the last command buffer
 // process stops instead, and says what the command buffer held (the compute shaders and passes encoded in it).
 #include <pthread.h>
 #include <unistd.h>
+static pthread_mutex_t cb_mu = PTHREAD_MUTEX_INITIALIZER;
 static char cb_trace[64][4096]; static _Atomic uint32_t cb_trace_n[64]; static uint32_t cb_ops;
 static void trace(const char *what) {
     cb_ops++;
@@ -93,25 +94,34 @@ static _Atomic uint64_t nflush[2];      // [1]: passes that went on in a new enc
 static int pass_open;                   // between RHIBeginRenderPass and RHIEndRenderPass
 static _Atomic uint64_t nforeign;       // uses of the command buffer from another thread than the one that began it
 const char *rn_encoding_thread_name(void);
-id<MTLCommandBuffer> rn_cmd(void) {
+static id<MTLCommandBuffer> rn_cmd_ensure_locked(void) {
     if (!X.queue) {
         X.queue = [dev() newCommandQueue]; X.zeros = [dev() newBufferWithLength:4096 options:MTLResourceStorageModeShared];
         pthread_t t; pthread_create(&t, NULL, gpu_guard, NULL); pthread_detach(t);
     }
     if (!X.cb) {
-        X.cb = [X.queue commandBuffer]; X.chunks = [NSMutableArray new]; X.chunk = nil;
-        uint64_t seq = ++cb_seq; cb_ring[seq & 63] = X.cb; enc_thread = pthread_self(); enc_known = 1; cb_open = 1;
+        id<MTLCommandBuffer> cb = [X.queue commandBuffer];
+        X.cb = cb; X.chunks = [NSMutableArray new]; X.chunk = nil;
+        uint64_t seq = ++cb_seq; cb_ring[seq & 63] = cb; enc_thread = pthread_self(); enc_known = 1; cb_open = 1;
         cb_trace_n[seq & 63] = 0; cb_trace[seq & 63][0] = 0; cb_ops = 0;
-        [X.cb addCompletedHandler:^(id<MTLCommandBuffer> b) { if (cb_done < seq) cb_done = seq; }];   // they complete in order
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> b) { if (cb_done < seq) cb_done = seq; }];   // they complete in order
     }
-    else if (!pthread_equal(enc_thread, pthread_self())) {      // two threads on one command buffer?
+    return X.cb;
+}
+id<MTLCommandBuffer> rn_cmd(void) {
+    pthread_mutex_lock(&cb_mu);
+    int created = (X.cb == nil);
+    id<MTLCommandBuffer> cb = rn_cmd_ensure_locked();
+    pthread_t owner = enc_thread;
+    pthread_mutex_unlock(&cb_mu);
+    if (!created && !pthread_equal(owner, pthread_self())) {      // two threads on one command buffer?
         static _Atomic int n; static char seen[12][140]; char me[64] = "", key[140]; pthread_getname_np(pthread_self(), me, sizeof me);
         snprintf(key, sizeof key, "%s|%s", me, rn_encoding_thread_name());
         int known = 0, k = n < 12 ? n : 12; for (int i = 0; i < k; i++) if (!strcmp(seen[i], key)) known = 1;
         if (!known && n < 12) { int i = n++; if (i < 12) { strcpy(seen[i], key); RN_LOG("commands encoded on thread \"%s\" into a command buffer begun on \"%s\" (encoder open: %s)\n", me, rn_encoding_thread_name(), X.enc ? "render" : X.cenc ? "compute" : "none"); } }
         nforeign++;
     }
-    return X.cb;
+    return cb;
 }
 // A resource the engine frees may still be read by command buffers not yet run (and through an argument buffer, by
 // address, with nothing holding it): its Metal object is released when the GPU has run every command buffer that
@@ -156,7 +166,14 @@ void rn_release_later(void *obj) {
     pthread_mutex_unlock(&later_mu);
 }
 // Command buffers are numbered: what is encoded now has run on the GPU once rn_cmd_done(rn_cmd_seq()).
-uint64_t rn_cmd_seq(void) { if (away()) return cb_seq + !cb_open; rn_cmd(); return cb_seq; }    // (from another thread: the number it will get)
+uint64_t rn_cmd_seq(void) {
+    if (away()) return cb_seq + !cb_open;
+    pthread_mutex_lock(&cb_mu);
+    rn_cmd_ensure_locked();
+    uint64_t seq = cb_seq;
+    pthread_mutex_unlock(&cb_mu);
+    return seq;
+}    // (from another thread: the number it will get)
 int rn_cmd_done(uint64_t seq) { return cb_done >= seq; }
 // Waits for that one, if it has not run yet (the render thread's): for that command buffer alone, not for all that
 // has been sent since. The engine fetches the last frame's occlusion queries, waiting, at the start of every frame;
@@ -172,7 +189,9 @@ int rn_cmd_wait(uint64_t seq) {     // 0: given up (from another thread than the
     }
     else if (seq > cb_committed || getenv("RT_RN_WAIT_ALL") || getenv("RT_RN_WAIT_FRAME")) { rn_gpu_wait(); return 1; }      // (_FRAME: the split stays, the wait is for all)      // still being encoded: send it and wait
     if (cb_seq - seq >= 64) { if (cb_done < seq) rn_gpu_wait(); return 1; }
+    pthread_mutex_lock(&cb_mu);
     id<MTLCommandBuffer> b = cb_ring[seq & 63];
+    pthread_mutex_unlock(&cb_mu);
     if (!b) { if (cb_done < seq) rn_gpu_wait(); return 1; }
     double w = secs(); [b waitUntilCompleted]; t_wait_us += (uint64_t)((secs() - w) * 1e6); t_waits++;
     if (cb_done < seq) cb_done = seq;        // (its handler may run a moment later; they complete in order)
@@ -253,23 +272,31 @@ static void frame_times(void) {
     t0 = t; t_gpu_us = t_cbs = t_wait_us = t_waits = 0;
 }
 void rn_cmd_commit(id<CAMetalDrawable> present, int wait) {
+    pthread_mutex_lock(&cb_mu);
     end_pass();
-    if (!X.cb) return;
+    id<MTLCommandBuffer> cb = X.cb;
+    if (!cb) { pthread_mutex_unlock(&cb_mu); return; }
     NSArray *keep = X.chunks;
-    [X.cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+    uint64_t seq = cb_seq;
+    X.last = cb;
+    cb_open = 0; X.cb = nil; X.chunks = nil; X.chunk = nil;
+    pthread_mutex_unlock(&cb_mu);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
         chunks_done(keep);
         t_gpu_us += (uint64_t)((b.GPUEndTime - b.GPUStartTime) * 1e6); t_cbs++;
         if (b.error) { static _Atomic int n; if (n++ < 8) RN_LOG("the GPU reports an error for a frame: %s\n", b.error.localizedDescription.UTF8String); }
     }];
-    if (present) [X.cb presentDrawable:present];
-    [X.cb commit]; cb_committed = cb_seq;
-    if (wait) { double w = secs(); [X.cb waitUntilCompleted]; t_wait_us += (uint64_t)((secs() - w) * 1e6); t_waits++; }
-    X.last = X.cb;
-    cb_open = 0; X.cb = nil; X.chunks = nil; X.chunk = nil;
+    if (present) [cb presentDrawable:present];
+    [cb commit]; cb_committed = seq;
+    if (wait) { double w = secs(); [cb waitUntilCompleted]; t_wait_us += (uint64_t)((secs() - w) * 1e6); t_waits++; }
 }
 void rn_gpu_wait(void) {
-    if (X.cb && !away()) rn_cmd_commit(nil, 1);
-    else if (X.last) { double w = secs(); [X.last waitUntilCompleted]; t_wait_us += (uint64_t)((secs() - w) * 1e6); t_waits++; }
+    pthread_mutex_lock(&cb_mu);
+    id<MTLCommandBuffer> cb = X.cb;
+    id<MTLCommandBuffer> last = X.last;
+    pthread_mutex_unlock(&cb_mu);
+    if (cb && !away()) rn_cmd_commit(nil, 1);
+    else if (last) { double w = secs(); [last waitUntilCompleted]; t_wait_us += (uint64_t)((secs() - w) * 1e6); t_waits++; }
 }
 void rn_blit_buffer(id<MTLBuffer> from, uint64_t from_offset, id<MTLBuffer> to, uint64_t to_offset, uint64_t n) {
     end_pass();

@@ -5,6 +5,7 @@
 !/.gitignore
 !/.gitmodules
 !/README.md
+!/MakeSH2App.command
 !/LICENSE
 !/.github/
 !/Makefile

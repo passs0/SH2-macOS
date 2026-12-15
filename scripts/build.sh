@@ -4,7 +4,7 @@
 # stored in this repository: everything is generated locally from your install, and the app reads the game data from
 # your install at run time.
 #
-# Usage: scripts/build.sh [path/to/SILENT HILL 2]   (the folder with SHProto.exe)
+# Usage: scripts/build.sh [path/to/SILENT HILL 2 | path/to/setup_silent_hill_2_*.exe]
 #
 # Progress lines start with "==> [n/6]" so an installer can follow along.
 
@@ -31,7 +31,38 @@ find_game() {
     done
 }
 GAME="${1:-$(find_game || true)}"
-[[ -n "$GAME" ]] || die "the game was not found. Pass the folder that contains SHProto.exe"
+[[ -n "$GAME" ]] || die "the game was not found. Pass the extracted folder or the GOG setup_*.exe installer"
+
+# If passed a GOG installer .exe (or a folder containing one), extract it into ~/Games/SILENT HILL 2.
+SETUP_EXE=""
+if [[ -f "$GAME" && "$GAME" == *.exe ]]; then
+    SETUP_EXE="$GAME"
+elif [[ -d "$GAME" && ! -f "$GAME/$EXE_REL" ]]; then
+    SETUP_EXE="$(find "$GAME" -maxdepth 1 -name 'setup_silent_hill_2*.exe' ! -name '*deluxe*' | head -n 1 || true)"
+fi
+if [[ -n "$SETUP_EXE" ]]; then
+    EXTRACTED="$HOME/Games/SILENT HILL 2"
+    if [[ ! -f "$EXTRACTED/$EXE_REL" ]]; then
+        command -v innoextract >/dev/null 2>&1 || die "'innoextract' is required to extract $(basename "$SETUP_EXE"). Install it with: brew install innoextract"
+        echo "==> Extracting GOG installer to $EXTRACTED (this takes a few minutes)"
+        TMP_EXTRACT="$HOME/Games/.sh2_extract_tmp"
+        rm -rf "$TMP_EXTRACT"
+        mkdir -p "$TMP_EXTRACT"
+        innoextract -s -d "$TMP_EXTRACT" "$SETUP_EXE"
+        if [[ -d "$TMP_EXTRACT/app" && -f "$TMP_EXTRACT/app/$EXE_REL" ]]; then
+            rm -rf "$EXTRACTED"
+            mv "$TMP_EXTRACT/app" "$EXTRACTED"
+        elif [[ -f "$TMP_EXTRACT/$EXE_REL" ]]; then
+            rm -rf "$EXTRACTED"
+            mv "$TMP_EXTRACT" "$EXTRACTED"
+        else
+            rm -rf "$TMP_EXTRACT"
+            die "extracted GOG installer did not contain $EXE_REL"
+        fi
+        rm -rf "$TMP_EXTRACT"
+    fi
+    GAME="$EXTRACTED"
+fi
 
 # GOG 1.0.10 (build 79785) release hashes (the Makefile checks the exe's hash again before translating).
 SHA_EXE=0ed4160d735a0f5ec44530e0a5979eee8c1c1bc12f447eb9bf1b20e2db6daf2c

@@ -7,7 +7,7 @@
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
-#include <stdatomic.h>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -99,8 +99,8 @@ static void *assemble_ll(DxcCtx *ctx, const char *data, size_t len, const char *
         result = malloc(*out_size);
         if (result) memcpy(result, out->GetBufferPointer(), *out_size);
     } else if (tag) {
-        static _Atomic int err_logged;
-        if (atomic_fetch_add(&err_logged, 1) < 5) {
+        static std::atomic<int> err_logged{0};
+        if (err_logged.fetch_add(1, std::memory_order_relaxed) < 5) {
             IDxcBlobEncoding *eb = NULL;
             if (r && r->GetErrorBuffer(&eb) >= 0 && eb) {
                 fprintf(stderr, "[rn] %s assemble failed (st=0x%x): %.*s\n", tag, (unsigned)st, (int)eb->GetBufferSize(), (const char *)eb->GetBufferPointer());

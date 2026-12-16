@@ -112,8 +112,7 @@ gen: patch-framework check-exe
 patch-framework:
 	@if [ -f tools/framework.patch ] && [ -d $(FW)/runtime ]; then \
 		if ! patch -p1 -d $(FW) -f -R -s -C < tools/framework.patch >/dev/null 2>&1; then \
-			git -C $(FW) checkout -- . 2>/dev/null || true; \
-			patch -p1 -d $(FW) -f -N -s < tools/framework.patch; \
+			python3 -c 'import hashlib,os,subprocess,sys; fw,pf=sys.argv[1],sys.argv[2]; sha=lambda p:hashlib.sha256(open(p,"rb").read()).digest(); cands=set(); [cands.add(l[6:].rstrip("\r\n")) for l in open(pf,encoding="utf-8",errors="replace") if (l.startswith("+++ b/") or (l.startswith("--- a/") and l[6:].strip()!="/dev/null"))]; cands.update(d for d in subprocess.check_output(["git","-C",fw,"diff","--name-only"],text=True).splitlines() if d); snap={p:(sha(p),os.stat(p).st_atime_ns,os.stat(p).st_mtime_ns) for p in (os.path.join(fw,r) for r in cands) if os.path.isfile(p)}; subprocess.run(["git","-C",fw,"checkout","--","."],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); subprocess.run(["patch","-p1","-d",fw,"-f","-N","-s"],stdin=open(pf,"rb"),check=True); [os.utime(p,ns=(at,mt)) for p,(h,at,mt) in snap.items() if os.path.isfile(p) and sha(p)==h]' "$(FW)" tools/framework.patch; \
 		fi; \
 	fi
 .PHONY: patch-framework

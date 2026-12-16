@@ -267,7 +267,7 @@ static int streaming_pool_mb(void) {
     if (!mb) {
         uint64_t ram = 0; size_t sz = sizeof ram;
         if (sysctlbyname("hw.memsize", &ram, &sz, NULL, 0) || !ram) ram = 16ull << 30;
-        mb = ram <= (8ull << 30) ? 1024 : ram <= (18ull << 30) ? 1536 : 2048;
+        mb = ram <= (8ull << 30) ? 1024 : ram <= (18ull << 30) ? 2560 : 3072;
     }
     return mb;
 }
@@ -324,7 +324,7 @@ static void rhi_Tick(CPU *c) {
     // FSR 3: the plugin's own backend that works through the RHI (its other one is a Direct3D 12 library)
     apply(c, "r.FidelityFX.FSR3.UseRHI=1,r.FidelityFX.FSR3.UseNativeDX12=0");
     // Visually-neutral Apple Silicon memory & hitch tuning:
-    // - Scale texture streaming pool (1024 / 1536 / 2048 MB) to system RAM & clamp to VRAM budget.
+    // - Scale texture streaming pool (1024 / 2560 / 3072 MB) to system RAM & clamp to VRAM budget.
     // - Bound render target pool, disable bulk shader-on-load spikes, fast startup PSO batching (50 ms) with low gameplay background cap (1.5 ms), disable LensFlare.
     apply_tuning(c);
     apply_streaming(c);

@@ -575,10 +575,73 @@ index a0c04e6..5c73869 100644
  // indirect call/jump to a guest or host address: the common case (a 16-byte-aligned function in the exe's
  // .text) is one table load inline at the call site; everything else goes to call_ind_slow in rt.c
 diff --git a/runtime/gamepad.m b/runtime/gamepad.m
-index 56a8851..2cabb02 100644
+index 56a8851..bfd1dcc 100644
 --- a/runtime/gamepad.m
 +++ b/runtime/gamepad.m
-@@ -86,6 +86,8 @@ int gamepad_state(int user, uint8_t out[16], int guide) {
+@@ -6,6 +6,8 @@
+ #include "rt.h"
+ #include <pthread.h>
+ #include <stdatomic.h>
++#include <time.h>
++#include <unistd.h>
+ 
+ enum {   // XINPUT_GAMEPAD buttons
+     XB_UP = 0x0001, XB_DOWN = 0x0002, XB_LEFT = 0x0004, XB_RIGHT = 0x0008, XB_START = 0x0010, XB_BACK = 0x0020,
+@@ -15,13 +17,23 @@
+ 
+ typedef struct {
+     GCController *gc;
+-    CHHapticEngine *engine; id<CHHapticAdvancedPatternPlayer> player; float rumble;
+     uint32_t packet; uint8_t last[12];
+ } Pad;
+ static Pad pads[4];
+ static pthread_mutex_t pmu = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_once_t once = PTHREAD_ONCE_INIT;
+ 
++static atomic_int pad_connected[4];
++static atomic_uint pad_gen[4];
++static atomic_int want_qlevel[4];
++static atomic_int rumble_dirty;
++static atomic_int haptic_worker_started;
++static atomic_int slot_engine_running[4];
++static atomic_int haptics_tripped;
++static pthread_mutex_t hmu = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t hcv = PTHREAD_COND_INITIALIZER;
++static void wake_haptic_worker(void);
++
+ // Windows tells programs about new devices with WM_DEVICECHANGE (DBT_DEVNODES_CHANGED), and games rescan
+ // XInput when they get it: send it to the game's window on every connect and disconnect.
+ extern uint64_t rt_last_surface_hwnd;
+@@ -39,19 +51,27 @@ static void assign(GCController *gc) {
+     if (slot >= 0 && !pads[slot].gc && gc.extendedGamepad) {
+         pads[slot] = (Pad){ .gc = gc };
+         gc.playerIndex = (GCControllerPlayerIndex)slot;
++        atomic_fetch_add_explicit(&pad_gen[slot], 1u, memory_order_acq_rel);
++        atomic_store_explicit(&want_qlevel[slot], 0, memory_order_release);
++        atomic_store_explicit(&pad_connected[slot], 1, memory_order_release);
+         rt_log("[gamepad] %s connected as player %d\n", gc.vendorName.UTF8String ?: "controller", slot + 1);
+     }
+     pthread_mutex_unlock(&pmu);
+     device_change();
+ }
+ static void release(GCController *gc) {
++    int woke = 0;
+     pthread_mutex_lock(&pmu);
+     for (int i = 0; i < 4; i++) if (pads[i].gc == gc) {
+-        [pads[i].engine stopWithCompletionHandler:nil];
+         pads[i] = (Pad){ 0 };
++        atomic_store_explicit(&pad_connected[i], 0, memory_order_release);
++        atomic_store_explicit(&want_qlevel[i], 0, memory_order_release);
++        atomic_fetch_add_explicit(&pad_gen[i], 1u, memory_order_acq_rel);
++        woke = 1;
+         rt_log("[gamepad] player %d disconnected\n", i + 1);
+     }
+     pthread_mutex_unlock(&pmu);
++    if (woke && atomic_load_explicit(&haptic_worker_started, memory_order_acquire)) wake_haptic_worker();
+     device_change();
+ }
+ static void init(void) {
+@@ -86,6 +106,8 @@ int gamepad_state(int user, uint8_t out[16], int guide) {
      if (g.dpad.right.pressed) b |= XB_RIGHT;
      if (g.buttonMenu.pressed) b |= XB_START;          // Xbox Menu, PlayStation Options, Switch +
      if (g.buttonOptions.pressed) b |= XB_BACK;        // Xbox View, PlayStation Share/Create, Switch -
@@ -587,6 +650,308 @@ index 56a8851..2cabb02 100644
      if (g.leftThumbstickButton.pressed) b |= XB_LTHUMB;
      if (g.rightThumbstickButton.pressed) b |= XB_RTHUMB;
      if (g.leftShoulder.pressed) b |= XB_LSHOULDER;
+@@ -119,59 +141,257 @@ int gamepad_connected(int user) {
+     return r;
+ }
+ 
+-// XInputSetState: the two motors (0-65535) become one haptic intensity, played as a continuous event whose
+-// intensity follows the game's requests.
++// XInputSetState: the two motors (0-65535) become one haptic intensity, driven asynchronously on a background thread.
++//
++// Calling CoreHaptics synchronously from XInputSetState stalls the caller (for example Wwise's AK::EventManager
++// while holding its audio lock) whenever macOS gamecontrollerd spins or blocks XPC, which in turn starves
++// GameThread's XInputGetState and Wwise's BankManager -> Unreal GC BeginDestroy. All CoreHaptics XPC lives on a
++// dedicated worker thread with 20-level intensity quantization, <=20 Hz coalescing, standard CHHapticPatternPlayer
++// (10s events refreshed every 8.5s with autoShutdownEnabled = YES), and a stall/error circuit-breaker.
+ //
+-// RT_HAPTICS turns the CoreHaptics side off, which some Macs need: with a controller connected, a live haptic
+-// client can send gamecontrollerd into a busy loop at ~190% CPU on two threads, and the game loses more frames the
+-// longer it runs (measured: 70 -> under 20 fps while the daemon climbed 100 -> 190%; frame time 5.3 -> 9.9 ms).
+-// The engine alone measured harmless (~6%); it is the continuous pattern player below that the daemon churns on.
+-// RT_HAPTICS=off never touches CoreHaptics: pad input works, rumble does not.
+-static int haptics_off(void) {
++// RT_HAPTICS=off skips CoreHaptics entirely (pad input keeps working); RT_HAPTICS=force disables the circuit-breaker.
++static int hmode_cached = 1;
++static pthread_once_t hmode_once = PTHREAD_ONCE_INIT;
++static void hmode_init(void) {
+     const char *mode = getenv("RT_HAPTICS");
+-    return mode && !strcmp(mode, "off");
+-}
+-static void rumble_locked(Pad *p, float level) {
+-    if (!p->gc.haptics) return;
+-    if (!p->engine) {
+-        p->engine = [p->gc.haptics createEngineWithLocality:GCHapticsLocalityDefault];
+-        if (!p->engine) return;
+-        p->engine.playsHapticsOnly = YES;
+-        p->engine.autoShutdownEnabled = NO;
+-        NSError *e = nil;
+-        if (![p->engine startAndReturnError:&e]) { p->engine = nil; return; }
+-        CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
+-            parameters:@[ [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1.0f] ]
+-            relativeTime:0 duration:3600];
+-        CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ ev ] parameters:@[] error:&e];
+-        p->player = pat ? [p->engine createAdvancedPlayerWithPattern:pat error:&e] : nil;
+-        if (!p->player) { [p->engine stopWithCompletionHandler:nil]; p->engine = nil; return; }
+-    }
+-    if (level == p->rumble) return;
+-    NSError *e = nil;
+-    if (level <= 0) { [p->player pauseAtTime:CHHapticTimeImmediate error:&e]; }
+-    else {
+-        CHHapticDynamicParameter *dp = [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl value:level relativeTime:0];
+-        [p->player sendParameters:@[ dp ] atTime:CHHapticTimeImmediate error:&e];
+-        if (p->rumble <= 0) {
+-            if (p->player.isMuted) p->player.isMuted = NO;
+-            [p->player resumeAtTime:CHHapticTimeImmediate error:&e] || [p->player startAtTime:CHHapticTimeImmediate error:&e];
++    if (mode && !strcmp(mode, "off")) hmode_cached = 0;
++    else if (mode && !strcmp(mode, "force")) hmode_cached = 2;
++    else hmode_cached = 1;
++}
++static int haptics_mode(void) {
++    pthread_once(&hmode_once, hmode_init);
++    return hmode_cached;
++}
++static int haptics_disabled(void) {
++    return haptics_mode() == 0 || atomic_load_explicit(&haptics_tripped, memory_order_acquire) != 0;
++}
++
++typedef struct {
++    CHHapticEngine *engine;
++    id<CHHapticPatternPlayer> player;
++    uint32_t gen;
++    int applied_q;
++    int playing;
++    uint64_t play_start_ns;
++    int consec_err;
++} HapticSlot;
++
++static uint64_t now_ns(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++}
++static void teardown_slot(HapticSlot *s, int i) {
++    @try {
++        if (s->player) [s->player stopAtTime:CHHapticTimeImmediate error:nil];
++        if (s->engine) [s->engine stopWithCompletionHandler:nil];
++    } @catch (NSException *x) { }
++    s->player = nil;
++    s->engine = nil;
++    s->playing = 0;
++    s->applied_q = 0;
++    s->play_start_ns = 0;
++    s->consec_err = 0;
++    atomic_store_explicit(&slot_engine_running[i], 0, memory_order_release);
++}
++static void wake_haptic_worker(void) {
++    pthread_mutex_lock(&hmu);
++    atomic_store_explicit(&rumble_dirty, 1, memory_order_release);
++    pthread_cond_signal(&hcv);
++    pthread_mutex_unlock(&hmu);
++}
++static void *haptic_worker(void *arg) {
++    (void)arg;
++    HapticSlot slots[4] = { 0 };
++    int any_playing = 0;
++    for (;;) {
++        int trip = 0;
++        const char *trip_reason = NULL;
++        double trip_ms = 0.0;
++        int did_work = 0;
++        @autoreleasepool {
++            pthread_mutex_lock(&hmu);
++            while (!atomic_exchange_explicit(&rumble_dirty, 0, memory_order_acq_rel)
++                   && !any_playing
++                   && !atomic_load_explicit(&haptics_tripped, memory_order_acquire)) {
++                pthread_cond_wait(&hcv, &hmu);
++            }
++            pthread_mutex_unlock(&hmu);
++
++            if (atomic_load_explicit(&haptics_tripped, memory_order_acquire)) {
++                for (int i = 0; i < 4; i++) teardown_slot(&slots[i], i);
++                break;
++            }
++
++            any_playing = 0;
++            for (int i = 0; i < 4; i++) {
++                HapticSlot *s = &slots[i];
++                uint32_t gen = atomic_load_explicit(&pad_gen[i], memory_order_acquire);
++                int q = atomic_load_explicit(&want_qlevel[i], memory_order_acquire);
++                if (gen != s->gen) {
++                    teardown_slot(s, i);
++                    s->gen = gen;
++                    did_work = 1;
++                }
++                if (q <= 0) {
++                    if (s->playing) {
++                        uint64_t t0 = now_ns();
++                        NSError *e = nil;
++                        BOOL ok = YES;
++                        @try {
++                            if (s->player) ok = [s->player stopAtTime:CHHapticTimeImmediate error:&e];
++                        } @catch (NSException *x) { ok = NO; }
++                        s->playing = 0;
++                        s->applied_q = 0;
++                        did_work = 1;
++                        double dt_ms = (double)(now_ns() - t0) / 1e6;
++                        if (!ok || e != nil) s->consec_err++; else s->consec_err = 0;
++                        if (haptics_mode() != 2 && (dt_ms > 250.0 || s->consec_err >= 3)) {
++                            trip = 1;
++                            trip_reason = dt_ms > 250.0 ? "stalled" : "failed";
++                            trip_ms = dt_ms;
++                            break;
++                        }
++                    }
++                    continue;
++                }
++
++                GCController *gc = nil;
++                pthread_mutex_lock(&pmu);
++                gc = pads[i].gc;
++                pthread_mutex_unlock(&pmu);
++                if (!gc || !gc.haptics) continue;
++
++                uint64_t t0 = now_ns();
++                int creating = (s->engine == nil);
++                int ch_op = 0;
++                NSError *e = nil;
++                BOOL ok = YES;
++                @try {
++                    if (!s->engine) {
++                        ch_op = 1;
++                        s->engine = [gc.haptics createEngineWithLocality:GCHapticsLocalityDefault];
++                        if (s->engine) {
++                            int idx = i;
++                            s->engine.playsHapticsOnly = YES;
++                            s->engine.autoShutdownEnabled = YES;
++                            s->engine.stoppedHandler = ^(CHHapticEngineStoppedReason r) {
++                                (void)r;
++                                atomic_store_explicit(&slot_engine_running[idx], 0, memory_order_release);
++                            };
++                            s->engine.resetHandler = ^{
++                                atomic_store_explicit(&slot_engine_running[idx], 0, memory_order_release);
++                            };
++                            if ([s->engine startAndReturnError:&e]) {
++                                atomic_store_explicit(&slot_engine_running[i], 1, memory_order_release);
++                                CHHapticEvent *ev = [[CHHapticEvent alloc]
++                                    initWithEventType:CHHapticEventTypeHapticContinuous
++                                    parameters:@[ [[CHHapticEventParameter alloc]
++                                        initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1.0f] ]
++                                    relativeTime:0 duration:10.0];
++                                CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ ev ] parameters:@[] error:&e];
++                                s->player = pat ? [s->engine createPlayerWithPattern:pat error:&e] : nil;
++                                if (!s->player) {
++                                    ok = NO;
++                                    [s->engine stopWithCompletionHandler:nil];
++                                    s->engine = nil;
++                                    atomic_store_explicit(&slot_engine_running[i], 0, memory_order_release);
++                                }
++                            } else {
++                                ok = NO;
++                                s->engine = nil;
++                                atomic_store_explicit(&slot_engine_running[i], 0, memory_order_release);
++                            }
++                        } else {
++                            ok = NO;
++                        }
++                    } else if (!atomic_load_explicit(&slot_engine_running[i], memory_order_acquire)) {
++                        ch_op = 1;
++                        if ([s->engine startAndReturnError:&e]) {
++                            atomic_store_explicit(&slot_engine_running[i], 1, memory_order_release);
++                            s->playing = 0;
++                        } else {
++                            ok = NO;
++                        }
++                    }
++
++                    if (ok && s->player && atomic_load_explicit(&slot_engine_running[i], memory_order_acquire)) {
++                        uint64_t cur_ns = now_ns();
++                        if (!s->playing || (cur_ns - s->play_start_ns) >= 8500000000ULL) {
++                            ch_op = 1;
++                            if ([s->player startAtTime:CHHapticTimeImmediate error:&e]) {
++                                s->playing = 1;
++                                s->play_start_ns = now_ns();
++                                s->applied_q = -1;
++                            } else {
++                                ok = NO;
++                            }
++                        }
++                        if (ok && s->playing && q != s->applied_q) {
++                            ch_op = 1;
++                            CHHapticDynamicParameter *dp = [[CHHapticDynamicParameter alloc]
++                                initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
++                                value:(float)q / 20.0f relativeTime:0];
++                            if ([s->player sendParameters:@[ dp ] atTime:CHHapticTimeImmediate error:&e]) {
++                                s->applied_q = q;
++                            } else {
++                                ok = NO;
++                            }
++                        }
++                    }
++                } @catch (NSException *x) { ok = NO; ch_op = 1; }
++
++                if (ch_op) {
++                    did_work = 1;
++                    double dt_ms = (double)(now_ns() - t0) / 1e6;
++                    if (!ok || e != nil) s->consec_err++; else s->consec_err = 0;
++                    double limit_ms = creating ? 1000.0 : 250.0;
++                    if (haptics_mode() != 2 && (dt_ms > limit_ms || s->consec_err >= 3)) {
++                        trip = 1;
++                        trip_reason = dt_ms > limit_ms ? "stalled" : "failed";
++                        trip_ms = dt_ms;
++                        break;
++                    }
++                }
++                if (s->playing) any_playing = 1;
++            }
++
++            if (trip) {
++                for (int i = 0; i < 4; i++) teardown_slot(&slots[i], i);
++                atomic_store_explicit(&haptics_tripped, 1, memory_order_release);
++                rt_log("[gamepad] CoreHaptics %s (%.0f ms) — disabling rumble for this session to prevent gamecontrollerd stalls (set RT_HAPTICS=off to skip)\n",
++                       trip_reason ?: "stalled", trip_ms);
++                break;
++            }
+         }
++        if (did_work || any_playing) usleep(50000);
+     }
+-    p->rumble = level;
++    return NULL;
+ }
++
++static pthread_once_t worker_once = PTHREAD_ONCE_INIT;
++static void start_haptic_worker(void) {
++    atomic_store_explicit(&rumble_dirty, 1, memory_order_release);
++    atomic_store_explicit(&haptic_worker_started, 1, memory_order_release);
++    pthread_t t;
++    if (pthread_create(&t, NULL, haptic_worker, NULL) == 0) pthread_detach(t);
++    else atomic_store_explicit(&haptic_worker_started, 0, memory_order_release);
++}
++
+ int gamepad_rumble(int user, uint16_t left, uint16_t right) {
+     pthread_once(&once, init);
+     if (user < 0 || user > 3) return 0;
+-    pthread_mutex_lock(&pmu);
+-    Pad *p = &pads[user];
+-    int ok = p->gc.extendedGamepad != nil;
+-    if (ok && !haptics_off()) {   // off: the pad is still reported as connected, only the haptics are skipped
+-        float level = (float)(left > right ? left : right) / 65535.0f;
+-        @try { rumble_locked(p, level); } @catch (NSException *x) { }
++    if (!atomic_load_explicit(&pad_connected[user], memory_order_acquire)) return 0;
++    if (haptics_disabled()) return 1;
++    uint16_t raw = left > right ? left : right;
++    int q = raw < 512 ? 0 : (int)(((uint32_t)raw * 20u + 32767u) / 65535u);
++    if (q > 20) q = 20;
++    int prev = atomic_exchange_explicit(&want_qlevel[user], q, memory_order_acq_rel);
++    if (q != prev) {
++        if (q > 0) pthread_once(&worker_once, start_haptic_worker);
++        if (atomic_load_explicit(&haptic_worker_started, memory_order_acquire)) wake_haptic_worker();
+     }
+-    pthread_mutex_unlock(&pmu);
+-    return ok;
++    return 1;
+ }
+ 
+ // XINPUT_BATTERY_INFORMATION { BatteryType, BatteryLevel }
 diff --git a/runtime/handles.c b/runtime/handles.c
 index b6a1fcf..8008733 100644
 --- a/runtime/handles.c

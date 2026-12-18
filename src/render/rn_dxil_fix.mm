@@ -119,8 +119,7 @@ static void *assemble_ll(DxcCtx *ctx, const char *data, size_t len, const char *
 // black). Guards applied to pixel shaders (and log/sqrt/rsqrt in compute shaders):
 //   - log() (23) and rsqrt() (25) inputs clamped via FMax(x, FLT_MIN / HALF_MIN)
 //   - sqrt() (24) inputs clamped via FMax(x, 0.0)
-//   - every pixel shader storeOutput.{f32,f16} value goes through select(isnan(v) || isinf(v), 0, v)
-//     using `fcmp ugt v, MAX | fcmp ult v, -MAX` (cannot be folded away like v - v, and leaves all finite values intact)
+//   - every pixel shader storeOutput.{f32,f16} value goes through select(isnan(v), 0, v)
 // When FMax is inserted into a module that does not already declare @dx.op.binary.{f32,f16}, the declaration is
 // added so DXC assembly never fails silently. (Metal Shader Converter also keeps NaN semantics and clamps NaN
 // sample coordinates to 0 via IRCompatibilityFlagDisableNanInfOptimization | IRCompatibilityFlagSampleNanToZero.)
@@ -228,9 +227,7 @@ extern "C" void *rn_dxil_fix(const void *dxil, size_t size, int strip_wave, int 
                     if (f != std::string_view::npos && f + 6 < close && cur[f + 6] == '%') {
                         std::string v(cur.substr(f + 6, close - f - 6));
                         char nm[48]; snprintf(nm, sizeof nm, "%%rnnan%d", k++);
-                        t.append("  "); t.append(nm); t.append("a = fcmp ugt float "); t.append(v); t.append(", 0x47EFFFFFE0000000\n");
-                        t.append("  "); t.append(nm); t.append("b = fcmp ult float "); t.append(v); t.append(", 0xC7EFFFFFE0000000\n");
-                        t.append("  "); t.append(nm); t.append(" = or i1 "); t.append(nm); t.append("a, "); t.append(nm); t.append("b\n");
+                        t.append("  "); t.append(nm); t.append(" = fcmp uno float "); t.append(v); t.append(", "); t.append(v); t.push_back('\n');
                         t.append("  "); t.append(nm); t.append("v = select i1 "); t.append(nm); t.append(", float 0.000000e+00, float "); t.append(v); t.push_back('\n');
                         std::string rep(nm); rep.push_back('v');
                         ensure_mod().replace(f + 6, close - (f + 6), rep);
@@ -243,9 +240,7 @@ extern "C" void *rn_dxil_fix(const void *dxil, size_t size, int strip_wave, int 
                     if (f != std::string_view::npos && f + 5 < close && cur[f + 5] == '%') {
                         std::string v(cur.substr(f + 5, close - f - 5));
                         char nm[48]; snprintf(nm, sizeof nm, "%%rnnan%d", k++);
-                        t.append("  "); t.append(nm); t.append("a = fcmp ugt half "); t.append(v); t.append(", 0xH7BFF\n");
-                        t.append("  "); t.append(nm); t.append("b = fcmp ult half "); t.append(v); t.append(", 0xHFBFF\n");
-                        t.append("  "); t.append(nm); t.append(" = or i1 "); t.append(nm); t.append("a, "); t.append(nm); t.append("b\n");
+                        t.append("  "); t.append(nm); t.append(" = fcmp uno half "); t.append(v); t.append(", "); t.append(v); t.push_back('\n');
                         t.append("  "); t.append(nm); t.append("v = select i1 "); t.append(nm); t.append(", half 0xH0000, half "); t.append(v); t.push_back('\n');
                         std::string rep(nm); rep.push_back('v');
                         ensure_mod().replace(f + 5, close - (f + 5), rep);

@@ -31,6 +31,7 @@ static struct {
     id<MTLCommandBuffer> cb, last;         // last: the one committed most recently
     id<MTLRenderCommandEncoder> enc;
     id<MTLComputeCommandEncoder> cenc;     // open between dispatches; never with enc
+    MTLBarrierScope cenc_dirty, cenc_writes; // argument-buffer UAV writes needing a barrier before the next dispatch in cenc
     RnRes *cpso;
     MTLRenderPassDescriptor *open, *made;   // made: the descriptor the open encoder was made with; open: set while its pass has ended and it may go on
     uint64_t statics[MAX_STATIC];          // RHISetStaticUniformBuffers: by static slot
@@ -229,7 +230,7 @@ void rn_end_pass(void);
 static _Atomic uint64_t vis_stat[8];      // ..., [5] queries ended with nothing drawn, [6] passes cut while a query was open, [7] results of 1..15 samples
 static int q_active, q_draws;
 static uint64_t vis_age[8][2];
-static void end_pass(void) { X.open = nil; if (X.enc && q_active) vis_stat[6]++; if (X.enc) { [X.enc endEncoding]; X.enc = nil; } if (X.cenc) { [X.cenc endEncoding]; X.cenc = nil; } }
+static void end_pass(void) { X.open = nil; if (X.enc && q_active) vis_stat[6]++; if (X.enc) { [X.enc endEncoding]; X.enc = nil; } if (X.cenc) { [X.cenc endEncoding]; X.cenc = nil; X.cenc_dirty = 0; } }
 // Commits the frame's command buffer. wait: until the GPU has run it (screenshots).
 // Where a frame's time goes, logged every 200 frames: GPU time of the command buffers, and the time this thread waited for them.
 #include <mach/mach_time.h>
@@ -1028,6 +1029,7 @@ static int set_view(IRDescriptorTableEntry *e, uint64_t guest, int kind, int wri
         if (write && !(t.usage & MTLTextureUsageShaderWrite)) return 0;
         IRDescriptorTableSetTexture(e, t, 0, 0);
         use(t, kind, write);
+        if (kind == ST_COMPUTE && write) X.cenc_writes |= MTLBarrierScopeTextures;
         if (((dump_state == 2 && (write || getenv("RT_RN_DUMP_CS_INPUTS"))) || (fix_lut && write) || mfx_on || mfx_watch) && kind == ST_COMPUTE && dump_ncs < 24) { dump_cs[dump_ncs].t = t; dump_cs[dump_ncs].write = write; dump_cs[dump_ncs++].slot = dbg_slot; }
         if (dump_state == 2 && kind == ST_PIXEL && dump_nin < 48 && dump_in_ok) { dump_in[dump_nin].t = t; dump_in[dump_nin++].slot = dbg_slot; }
         return 1;
@@ -1044,6 +1046,7 @@ static int set_view(IRDescriptorTableEntry *e, uint64_t guest, int kind, int wri
         use(mb, kind, write);
         if (dump_state == 2 && kind == ST_PIXEL && dump_nin < 48 && dump_in_ok) { dump_in[dump_nin].b = mb; dump_in[dump_nin].offset = v->offset; dump_in[dump_nin++].slot = dbg_slot; }
         if (bv.textureBufferView) use(bv.textureBufferView, kind, write);
+        if (kind == ST_COMPUTE && write) X.cenc_writes |= MTLBarrierScopeBuffers | (bv.textureBufferView ? MTLBarrierScopeTextures : 0);
         if (dump_state == 2 && kind == ST_COMPUTE && dump_ncb < 24 && getenv("RT_RN_DUMP_CS")) { dump_cb[dump_ncb].b = mb; dump_cb[dump_ncb].off = v->offset; dump_cb[dump_ncb].fmt = v->format; dump_cb[dump_ncb].write = write; dump_cb[dump_ncb++].slot = dbg_slot; }
         return 1;
     }
@@ -1426,7 +1429,7 @@ static void ctx_DrawIndexedIndirect(CPU *c) { indexed_indirect(A1, A2, (uint64_t
 static id<MTLComputeCommandEncoder> compute(void) {
     prof_flush();
     if (X.enc) { [X.enc endEncoding]; X.enc = nil; }
-    if (!X.cenc) { X.cenc = [rn_cmd() computeCommandEncoder]; enc_gen++; if (hud()) X.cenc.label = [NSString stringWithFormat:@"compute %.12s", X.cpso ? ({ RnRes *q = rn_res_find(((RnPipeline *)X.cpso->data)->cs); q ? q->name : "?"; }) : "clear"]; }
+    if (!X.cenc) { X.cenc = [rn_cmd() computeCommandEncoder]; X.cenc_dirty = 0; enc_gen++; if (hud()) X.cenc.label = [NSString stringWithFormat:@"compute %.12s", X.cpso ? ({ RnRes *q = rn_res_find(((RnPipeline *)X.cpso->data)->cs); q ? q->name : "?"; }) : "clear"]; }
     return X.cenc;
 }
 static int mfx_role(const char *name);
@@ -1448,7 +1451,7 @@ static RnRes *prepare_compute(void) {
         cs->cs_flags = fl;
         cs->mfx_role = (uint8_t)mfx_role(cs->name);
     }
-    dbg_shader = cs->name; dump_ncs = 0; fix_lut = (cs->cs_flags & 2) != 0;
+    dbg_shader = cs->name; dump_ncs = 0; fix_lut = (cs->cs_flags & 2) != 0; X.cenc_writes = 0;
     bind_stage(cs->data, cs->srt, &X.st[ST_COMPUTE], ST_COMPUTE);
     return cs;
 }
@@ -1951,7 +1954,13 @@ static void ctx_DispatchComputeShader(CPU *c) {
     if (trace_want()) { char nm[80]; snprintf(nm, sizeof nm, "%.12s(%ux%ux%u)", cs->name, x, y, z); trace(nm); } else cb_ops++;
     if (mfx_probe > 0) { mfx_probe--; RN_LOG("  probe: cs %.12s %s [%s] %ux%ux%u role %c\n", cs->name, sh->entry, ev_depth ? ev[ev_depth < 16 ? ev_depth - 1 : 15] : "-", x, y, z, mfx_role(cs->name) ? mfx_role(cs->name) : '-'); }
     if ((mfx_on || mfx_watch) && mfx_dispatch(cs, sh)) return;
-    if (x && y && z) [X.cenc dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(sh->tg[0], sh->tg[1], sh->tg[2])];
+    static int cs_barrier = -1;
+    if (cs_barrier < 0) cs_barrier = !getenv("RT_RN_NO_CS_BARRIER");
+    if (x && y && z) {
+        if (cs_barrier && X.cenc_dirty) { [X.cenc memoryBarrierWithScope:X.cenc_dirty]; X.cenc_dirty = 0; }
+        [X.cenc dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(sh->tg[0], sh->tg[1], sh->tg[2])];
+        X.cenc_dirty |= X.cenc_writes;
+    }
     ndispatch++;
     if (mfx_watch && !mfx_on) {     // FSR 3 upscaling with MetalFX Frame Generation: capture dilated depth & motion vectors
         id<MTLTexture> d = nil, m = nil;
@@ -1985,6 +1994,7 @@ static void ctx_DispatchIndirectComputeShader(CPU *c) {
     if (trace_want()) { char nm[80]; snprintf(nm, sizeof nm, "%.12s(indirect)", cs->name); trace(nm); } else cb_ops++;
     [X.cenc dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>)ab->obj indirectBufferOffset:(uint32_t)A2
                              threadsPerThreadgroup:MTLSizeMake(sh->tg[0], sh->tg[1], sh->tg[2])];
+    X.cenc_dirty |= X.cenc_writes;
     ndispatch++;
     if (dump_state == 2 && getenv("RT_RN_LOG_CS")) RN_LOG("  (indirect, arguments at %u of a buffer of %llu bytes:)\n", (uint32_t)A2, (unsigned long long)ab->size);
     log_dispatch(cs, sh, 0, 0, 0);

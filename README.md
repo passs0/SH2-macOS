@@ -76,6 +76,7 @@ Or pass the path to your extracted GOG folder or `setup_silent_hill_2_*.exe` dir
 ## Credits
 
 - Upstream [NightSightProductions/SH2-Recomp](https://github.com/NightSightProductions/SH2-Recomp) and [Recomp-Framework](https://github.com/NightSightProductions/Recomp-Framework).
+- [pikandchute/fsr4-native-macos](https://github.com/pikandchute/fsr4-native-macos) — native macOS FSR 4 upscaling and ANR frame generation runtime.
 - Built with [Google Antigravity](https://antigravity.google) — GOG adaptation, MetalFX/FSR 4 + ANR integration, shader/cache/performance optimizations, controller/audio fixes, and built-in cheats on top of upstream SH2-Recomp, steered and playtested by hand.
 
 ## License

@@ -40,7 +40,6 @@ if [[ -f "$GAME" && "$GAME" == *.exe ]]; then
 elif [[ -d "$GAME" && ! -f "$GAME/$EXE_REL" ]]; then
     SETUP_EXE="$(find "$GAME" -maxdepth 1 -name 'setup_silent_hill_2*.exe' ! -name '*deluxe*' | head -n 1 || true)"
 fi
-EXTRACTED_FROM_SETUP=0
 if [[ -n "$SETUP_EXE" ]]; then
     EXTRACTED="$HOME/Games/SILENT HILL 2"
     if [[ ! -f "$EXTRACTED/$EXE_REL" ]]; then
@@ -68,7 +67,6 @@ if [[ -n "$SETUP_EXE" ]]; then
             die "extracted GOG installer did not contain $EXE_REL"
         fi
         rm -rf "$TMP_EXTRACT"
-        EXTRACTED_FROM_SETUP=1
     fi
     GAME="$EXTRACTED"
 fi
@@ -221,7 +219,7 @@ if [[ "${SH2_NO_INSTALL:-0}" != "1" ]]; then
 else
     echo "Built: $ROOT/build/SILENT HILL 2.app"
 fi
-if [[ "${SH2_SELF_CONTAINED:-1}" == "1" && "$EXTRACTED_FROM_SETUP" == "1" ]]; then
-    rm -rf "$EXTRACTED"
+if [[ "${SH2_SELF_CONTAINED:-1}" == "1" && "${SH2_KEEP_GAMES_DIR:-0}" != "1" && -d "$HOME/Games/SILENT HILL 2" ]]; then
+    rm -rf "$HOME/Games/SILENT HILL 2"
     rmdir "$HOME/Games" 2>/dev/null || true
 fi

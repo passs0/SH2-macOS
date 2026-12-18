@@ -68,7 +68,7 @@ Or pass the path to your extracted GOG folder or `setup_silent_hill_2_*.exe` dir
 - `MakeSH2App.command` (via `scripts/build.sh`) extracts `setup_*.exe` if needed, verifies your GOG executable, translates the game and its audio/TBB DLLs (~3 min), compiles the arm64 app (~15 min on a 10-core Mac), bundles FSR 4 + game data, and installs `SILENT HILL 2.app` into `/Applications`.
 - To update an existing build quickly after pulling new commits: `cd SH2-macOS && git pull && ./MakeSH2App.command` only recompiles changed runtime and renderer files without re-translating the game.
 - Saves live in `~/Library/Application Support/sh2-recomp`; logs are written to `~/Library/Logs/SH2-recomp.log`.
-- For the cleanest 1080p image, set **MetalFX Preset** to **Quality**. If interactables show a white dot, switch **Settings > Gameplay / HUD > Interaction Icon** to **Button Prompts**.
+- For the cleanest 1080p image, set **MetalFX Preset** to **Quality**.
 - Debugging aids: `RT_RN_SHOT=<prefix>` saves the back buffer, `RT_RN_CVAR_FILE=<file>` sets console variables in a running game, `RT_RN_DUMP_PASSES=<folder>` with `RT_RN_DUMP_KEY=1` writes every render pass of one frame (hold `F9`).
 
 *No game assets or binaries are included. Generated C files and converted Metal shaders are derived from your own copy of SILENT HILL 2 and must not be redistributed.*

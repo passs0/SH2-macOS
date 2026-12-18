@@ -6,6 +6,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CAEDRMetadata.h>
 #import <AppKit/AppKit.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <pthread.h>
 #include <mach/mach_time.h>
 #include <stdatomic.h>
@@ -16,6 +17,25 @@
 extern void *rt_window_metal_layer(uint64_t hwnd);
 extern uint64_t rt_last_surface_hwnd;
 extern int cocoa_is_focused(void);
+
+// Prevent macOS display sleep and screensaver during long cutscenes or gamepad-only play while the game is focused.
+static IOPMAssertionID awake_id;
+static void awake_release(void) {
+    if (awake_id) { IOPMAssertionRelease(awake_id); awake_id = 0; }
+}
+static void keep_awake(int focused) {
+    static int atexit_done;
+    if (focused && !awake_id) {
+        if (IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionLevelOn,
+                                        CFSTR("SILENT HILL 2 is running"), &awake_id) == kIOReturnSuccess) {
+            if (!atexit_done) { atexit_done = 1; atexit(awake_release); }
+        } else {
+            awake_id = 0;
+        }
+    } else if (!focused && awake_id) {
+        awake_release();
+    }
+}
 
 typedef struct { uint64_t rhi; uint64_t hwnd; void *layer; uint32_t w, h, format; int fullscreen; uint64_t presents; uint64_t back; uint32_t back_format; int hdr; } Viewport;   // back: the back buffer, an FRHITexture *
 static Viewport viewports[8];
@@ -466,9 +486,11 @@ static void ctx_EndDrawingViewport(CPU *c) {
         rn_cmd_commit(d, want_shot);
         if (want_shot) shot(src, every > 0 ? shot_name : n);
         if (layer && (A2 & 1)) {
+            int focused = cocoa_is_focused();
+            keep_awake(focused);
             static int bg_throttle = -1;
             if (bg_throttle < 0) { const char *e = getenv("RT_RN_BG_THROTTLE"); bg_throttle = e ? atoi(e) != 0 : 1; }
-            if (bg_throttle && !cocoa_is_focused()) usleep(33000);
+            if (bg_throttle && !focused) usleep(33000);
         }
         if (fg_on && n % 600 == 0) RN_LOG("MetalFX frame generation: %llu pictures made between frames so far\n", (unsigned long long)fg_shown);
         if (n == 1 || n % 600 == 0) {

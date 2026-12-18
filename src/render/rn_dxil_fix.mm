@@ -85,7 +85,9 @@ static bool needs_nan_guard(std::string_view sv) {
     return sv.find("@dx.op.unary.f32(") != std::string_view::npos
         || sv.find("@dx.op.unary.f16(") != std::string_view::npos
         || sv.find("@dx.op.storeOutput.f32(") != std::string_view::npos
-        || sv.find("@dx.op.storeOutput.f16(") != std::string_view::npos;
+        || sv.find("@dx.op.storeOutput.f16(") != std::string_view::npos
+        || sv.find("@dx.op.textureStore.f32(") != std::string_view::npos
+        || sv.find("@dx.op.textureStore.f16(") != std::string_view::npos;
 }
 
 static void *assemble_ll(DxcCtx *ctx, const char *data, size_t len, const char *tag, size_t *out_size) {
@@ -114,12 +116,13 @@ static void *assemble_ll(DxcCtx *ctx, const char *data, size_t len, const char *
     return result;
 }
 
-// White outlines along dark edges: sharpening or temporal ringing takes a pixel next to pure black below zero,
-// log()/pow()/sqrt()/rsqrt() of that is NaN, and Metal turns NaN UV lookups and UNORM stores into white (D3D gives
-// black). Guards applied to pixel shaders (and log/sqrt/rsqrt in compute shaders):
+// White outlines along dark edges & HDR blowout/streaks: sharpening, temporal ringing, or post-upscale DOF/bloom/particles
+// can produce negative inputs to log()/sqrt()/rsqrt() or NaN/±Inf outputs (divide-by-zero / FP16 overflow > 65504), and
+// Metal turns NaN/Inf into bright white/colored blowouts where D3D gives zero. Guards applied to pixel & compute shaders:
 //   - log() (23) and rsqrt() (25) inputs clamped via FMax(x, FLT_MIN / HALF_MIN)
 //   - sqrt() (24) inputs clamped via FMax(x, 0.0)
-//   - every pixel shader storeOutput.{f32,f16} value goes through select(isnan(v), 0, v)
+//   - every pixel shader storeOutput.{f32,f16} and compute textureStore.{f32,f16} value goes through
+//     select(!isfinite(v), 0, v) using `d = fsub v, v; fcmp uno d, d` (catches both NaN and ±Inf)
 // When FMax is inserted into a module that does not already declare @dx.op.binary.{f32,f16}, the declaration is
 // added so DXC assembly never fails silently. (Metal Shader Converter also keeps NaN semantics and clamps NaN
 // sample coordinates to 0 via IRCompatibilityFlagDisableNanInfOptimization | IRCompatibilityFlagSampleNanToZero.)
@@ -221,15 +224,22 @@ extern "C" void *rn_dxil_fix(const void *dxil, size_t size, int strip_wave, int 
                         }
                     }
                 }
+                auto emit_finite_guard = [&](std::string_view v, bool is_f16) -> std::string {
+                    char nm[48]; snprintf(nm, sizeof nm, "%%rnnan%d", k++);
+                    const char *ty = is_f16 ? "half" : "float";
+                    const char *zero = is_f16 ? "0xH0000" : "0.000000e+00";
+                    t.append("  "); t.append(nm); t.append("d = fsub "); t.append(ty); t.push_back(' '); t.append(v); t.append(", "); t.append(v); t.push_back('\n');
+                    t.append("  "); t.append(nm); t.append(" = fcmp uno "); t.append(ty); t.push_back(' '); t.append(nm); t.append("d, "); t.append(nm); t.append("d\n");
+                    t.append("  "); t.append(nm); t.append("v = select i1 "); t.append(nm); t.append(", "); t.append(ty); t.push_back(' '); t.append(zero); t.append(", "); t.append(ty); t.push_back(' '); t.append(v); t.push_back('\n');
+                    std::string rep(nm); rep.push_back('v');
+                    return rep;
+                };
                 size_t a = cur.find("@dx.op.storeOutput.f32(");
                 if (a != std::string_view::npos) {
                     size_t close = cur.find(')', a), f = close == std::string_view::npos ? std::string_view::npos : cur.rfind("float ", close);
                     if (f != std::string_view::npos && f + 6 < close && cur[f + 6] == '%') {
                         std::string v(cur.substr(f + 6, close - f - 6));
-                        char nm[48]; snprintf(nm, sizeof nm, "%%rnnan%d", k++);
-                        t.append("  "); t.append(nm); t.append(" = fcmp uno float "); t.append(v); t.append(", "); t.append(v); t.push_back('\n');
-                        t.append("  "); t.append(nm); t.append("v = select i1 "); t.append(nm); t.append(", float 0.000000e+00, float "); t.append(v); t.push_back('\n');
-                        std::string rep(nm); rep.push_back('v');
+                        std::string rep = emit_finite_guard(v, false);
                         ensure_mod().replace(f + 6, close - (f + 6), rep);
                         cur = mod_line;
                     }
@@ -239,14 +249,40 @@ extern "C" void *rn_dxil_fix(const void *dxil, size_t size, int strip_wave, int 
                     size_t close = cur.find(')', a16), f = close == std::string_view::npos ? std::string_view::npos : cur.rfind("half ", close);
                     if (f != std::string_view::npos && f + 5 < close && cur[f + 5] == '%') {
                         std::string v(cur.substr(f + 5, close - f - 5));
-                        char nm[48]; snprintf(nm, sizeof nm, "%%rnnan%d", k++);
-                        t.append("  "); t.append(nm); t.append(" = fcmp uno half "); t.append(v); t.append(", "); t.append(v); t.push_back('\n');
-                        t.append("  "); t.append(nm); t.append("v = select i1 "); t.append(nm); t.append(", half 0xH0000, half "); t.append(v); t.push_back('\n');
-                        std::string rep(nm); rep.push_back('v');
+                        std::string rep = emit_finite_guard(v, true);
                         ensure_mod().replace(f + 5, close - (f + 5), rep);
                         cur = mod_line;
                     }
                 }
+                auto guard_tex_store = [&](std::string_view op, std::string_view tok, bool is_f16) {
+                    size_t ts = cur.find(op);
+                    if (ts == std::string_view::npos) return;
+                    size_t close = cur.find(')', ts);
+                    if (close == std::string_view::npos) return;
+                    // Collect all `float %...` / `half %...` value args and replace right-to-left so offsets stay valid.
+                    size_t spans[4][2]; int nsp = 0;
+                    size_t scan = ts + op.size();
+                    while (nsp < 4) {
+                        size_t p = cur.find(tok, scan);
+                        if (p == std::string_view::npos || p >= close) break;
+                        size_t vs = p + tok.size();
+                        if (vs < close && cur[vs] == '%') {
+                            size_t ve = cur.find_first_of(",)", vs);
+                            if (ve != std::string_view::npos && ve <= close) {
+                                spans[nsp][0] = vs; spans[nsp][1] = ve - vs; nsp++;
+                            }
+                        }
+                        scan = vs;
+                    }
+                    for (int i = nsp - 1; i >= 0; i--) {
+                        std::string v(cur.substr(spans[i][0], spans[i][1]));
+                        std::string rep = emit_finite_guard(v, is_f16);
+                        ensure_mod().replace(spans[i][0], spans[i][1], rep);
+                        cur = mod_line;
+                    }
+                };
+                guard_tex_store("@dx.op.textureStore.f32(", ", float ", false);
+                guard_tex_store("@dx.op.textureStore.f16(", ", half ", true);
                 t.append(cur); t.push_back('\n');
             }
             if (k) {

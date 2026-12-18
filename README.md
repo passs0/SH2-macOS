@@ -24,22 +24,22 @@
 - **GOG `1.0.10` ready:** Remapped for the GOG Windows build (`79785`) with Steam checks removed, launching straight into an offline account without a sign-in prompt.
 - **Native arm64 and Metal:** Unreal Engine 5.1 and the game code run natively on Apple Silicon with the game's own lighting, shadows and **true HDR10/EDR** (Rec. 2020 PQ output, without the washed-out colors typical of Wine HDR).
 - **MetalFX & built-in FSR 4 upscaling + ANR frame generation:** Apple's MetalFX temporal scaler stands in for DLSS, and ANR/MetalFX frame interpolation doubles the output frame rate on macOS 26+. `pikandchute/fsr4-native-macos` (`libfsr4hook.dylib` + runtime assets) is bundled directly inside `SILENT HILL 2.app` and activates automatically on macOS 26+, falling back cleanly to stock MetalFX on macOS 15+.
-- **No white outlines on dark edges:** The game's sharpening filter takes pixels next to pure black below zero, and Metal turned the resulting NaN into white where D3D stores black. Pixel shaders are now guarded against it.
+- **No dark-edge outlines or HDR NaN/Inf blowouts:** Pixel and compute shaders are guarded against negative `log`/`sqrt`/`rsqrt` domains and `NaN`/`±Inf` outputs (which Metal otherwise turns into bright white edges or bloom blowouts where D3D writes zero).
 - **Caches that stay small:** Converted shaders and sharded Metal pipelines are cached under `~/Library/Caches/sh2-recomp` by version, with older version caches cleared at startup.
-- **Controller and audio fixes:** DualSense and DualShock touchpad clicks open the inventory, controller haptics run off-thread to prevent macOS `gamecontrollerd` stalls and audio/GC freezes, and a macOS audio startup crash is fixed.
+- **Controller, audio, and display fixes:** DualSense and DualShock touchpad clicks open the inventory, controller haptics run off-thread to prevent macOS `gamecontrollerd` stalls and audio/GC freezes, a macOS audio startup crash is fixed, and the display stays awake during long cutscenes while the game is focused.
 - **Built-in cheats:** Use the **Cheats** menu bar item or press `F5` (God Mode), `F6` (Unlimited Ammo), or `F7` (Low Mesh Detail).
 
-## Performance (M2 Pro)
+## Performance (16 GB M2 Pro)
 
-Measured at 1080p with MetalFX Balanced (the game renders `1130x636`), Epic preset:
+Measured at 1080p with **FSR 4.1.1 Balanced** (`1130x636` → `1920x1080`) and **ANR 2x Frame Generation** across a full playthrough (420,000+ rendered / 840,000+ displayed frames, High/Epic settings):
 
-| Mode | Render rate | Output | GPU time per rendered frame |
+| Scene | Render rate | Displayed output | Median GPU time |
 | :--- | :--- | :--- | :--- |
-| Frame generation off (apartment room) | ~37 FPS | ~37 FPS | ~27 ms |
-| Frame generation on (apartment room) | ~29 FPS | ~57 FPS | ~35 ms |
-| FSR 4.1.1 + ANR Frame Generation (2h 16m gameplay, 16 GB M2 Pro) | ~22 FPS avg (23 median) | ~45 FPS avg (up to ~58 FPS) | ~60 ms avg (58 ms median; ~0.17 ms FSR 4 CPU) |
+| Full playthrough gameplay (interiors, fog, combat, boss fights) | ~25 FPS avg / median | **~50 FPS** (47–56 FPS typical) | ~52 ms (~0.15 ms FSR 4 CPU) |
+| Lighter indoor rooms (apartment) | ~29 FPS | **~57 FPS** | ~35 ms |
+| Frame generation off (apartment) | ~37 FPS | ~37 FPS | ~27 ms |
 
-- **Frame pacing (2h 16m continuous DualSense playtest):** 0 freezes >= 500 ms across 180,000 rendered frames (356,000+ displayed with 2x frame generation), max gameplay hitch 388 ms (only 7 hitches >= 250 ms), and ~6.5 GB avg / 6.9 GB peak Metal memory with a 2560 MB texture streaming pool.
+- **Almost stutter-free pacing:** 0 gameplay freezes ≥ 500 ms across hours of continuous DualSense play (only brief level-unload transitions), ~6.5 GB avg / 6.9 GB peak Metal memory with a 2560 MB texture streaming pool.
 - **GPU-limited, not CPU-limited:** Lumen's screen probes, volumetric fog, and compute passes dominate GPU time on an M2 Pro; render-thread CPU stays well ahead of the GPU.
 - **First run:** Shaders are converted and cached as encountered (accelerated by parallel Metal/DXC compilation and a larger startup pipeline batch budget); subsequent launches load straight from the warm cache.
 

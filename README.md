@@ -21,12 +21,14 @@
 
 ## What it does
 
+Built on top of [NightSightProductions/SH2-Recomp](https://github.com/NightSightProductions/SH2-Recomp) (`718fc0f`):
+
 - **GOG `1.0.10` ready:** Remapped for the GOG Windows build (`79785`) with Steam checks removed, launching straight into an offline account without a sign-in prompt.
 - **Native arm64 and Metal:** Unreal Engine 5.1 and the game code run natively on Apple Silicon, replacing the engine's D3D12 RHI directly with Metal (no Direct3D runs at runtime), with the game's own lighting, shadows, and **true HDR10/EDR** (Rec. 2020 PQ output, without the washed-out colors typical of Wine HDR).
-- **MetalFX & built-in FSR 4 upscaling + ANR frame generation:** Apple's MetalFX temporal scaler stands in for DLSS, and ANR/MetalFX frame interpolation doubles the output frame rate on macOS 26+. `pikandchute/fsr4-native-macos` (`libfsr4hook.dylib` + runtime assets) is bundled directly inside `SILENT HILL 2.app` and activates automatically on macOS 26+, falling back cleanly to stock MetalFX on macOS 15+.
+- **MetalFX & built-in FSR 4.1.1 + ANR 2× frame generation:** Apple's MetalFX temporal scaler stands in for DLSS, and `pikandchute/fsr4-native-macos` (`libfsr4hook.dylib` + runtime assets) is bundled directly inside `SILENT HILL 2.app` — activating automatically on macOS 26+ and falling back cleanly to stock MetalFX on macOS 15+.
 - **No dark-edge outlines or HDR NaN/Inf artifacts:** Pixel and compute shaders clamp negative `log`/`sqrt`/`rsqrt` domains, and both pixel `storeOutput` and compute `textureStore` zero `NaN` and `±Inf` (preventing bright white dark-edge outlines, cutscene HDR blowouts, and muzzle-flash streaks where Metal otherwise diverges from D3D).
-- **Caches that stay small:** Converted shaders and sharded Metal pipelines are cached under `~/Library/Caches/sh2-recomp` by version, with older version caches cleared at startup.
-- **Controller, audio, and display fixes:** DualSense and DualShock touchpad clicks open the inventory, controller haptics run off-thread to prevent macOS `gamecontrollerd` stalls and audio/GC freezes, a macOS audio startup crash is fixed, and the display stays awake during long cutscenes while the game is focused.
+- **Lean caches & faster first launch:** Parallel shader/pipeline compilation, versioned auto-pruning caches under `~/Library/Caches/sh2-recomp`, stripped binary symbols, and memory/thermal tuning.
+- **Smoother pacing, controller, audio, and display fixes:** DualSense/DualShock touchpad clicks open the inventory, CoreHaptics runs off-thread (preventing `gamecontrollerd` stalls and audio/GC freezes), streaming/GC hitch-smoothing CVars plus runtime/Metal stall and AppKit deadlock fixes reduce stutters, a macOS audio startup crash is fixed, and the display stays awake during long cutscenes while focused.
 - **Built-in cheats:** Use the **Cheats** menu bar item or press `F5` (God Mode), `F6` (Unlimited Ammo), or `F7` (Low Mesh Detail).
 
 ## Performance (16 GB M2 Pro)
@@ -47,17 +49,6 @@ Measured at 1080p with **FSR 4.1.1 Balanced** (`1130x636` → `1920x1080`) and *
 
 - **Brief traversal and shader hitches:** Rare spikes under ~400 ms when entering brand-new areas or compiling newly encountered shaders.
 - **Delayed level streaming:** Moving quickly into a new area can occasionally outpace background level streaming until geometry finishes loading.
-- **Frame rate:** GPU-bound by the engine's Lumen, volumetric fog, and compute passes.
-
-## Improvements over upstream
-
-On top of [NightSightProductions/SH2-Recomp](https://github.com/NightSightProductions/SH2-Recomp) (`718fc0f`):
-
-- **GOG `1.0.10` offline support:** Remapped for the GOG release with Steam checks removed.
-- **Bundled FSR 4.1.1 + ANR 2× Frame Generation:** Automatic on macOS 26+ with clean MetalFX fallback on macOS 15+.
-- **Cleaner HDR & lighting:** `log`/`sqrt`/`rsqrt` domain clamping plus `NaN`/`±Inf` guards on both pixel outputs and compute texture stores.
-- **Smoother pacing & fewer stalls:** Off-thread controller haptics, streaming/GC hitch-smoothing CVars, runtime/Metal stall fixes, and main-thread AppKit deadlock fixes.
-- **Faster first launch & leaner footprint:** Parallel shader/pipeline compilation, versioned auto-pruning caches, stripped binary symbols, and memory/thermal tuning.
 
 ## Install
 

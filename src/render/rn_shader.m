@@ -48,8 +48,8 @@ static void init(void) {
 // NaN or infinity ever occurs; D3D shaders do not: a sharpening filter dividing by the contrast of a pixel next to pure
 // black (0/0) gave bright outlines on every dark edge. IRCompatibilityFlagDisableNanInfOptimization (1 << 9) keeps the
 // semantics. RT_RN_IR_FLAGS=<n> sets others (0: the converter's defaults).
-// SHADER_FIX: bumped with each change to what the converted shaders contain (rn_dxil_fix.mm's guards: 5 = pixel storeOutput NaN + ±Inf via fcmp ugt/ult MAX)
-#define RN_SHADER_FIX 5
+// SHADER_FIX: bumped with each change to what the converted shaders contain (rn_dxil_fix.mm's guards: 6 = pixel storeOutput + compute textureStore NaN/±Inf via fcmp ugt/ult MAX)
+#define RN_SHADER_FIX 6
 const char *rn_cache_tag(void) {
     static char tag[32];
     if (!tag[0]) { if (rn_ir_flags()) snprintf(tag, sizeof tag, "f%xg%d", rn_ir_flags(), RN_SHADER_FIX); else snprintf(tag, sizeof tag, "plain"); }

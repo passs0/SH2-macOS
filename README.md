@@ -49,6 +49,16 @@ Measured at 1080p with **FSR 4.1.1 Balanced** (`1130x636` → `1920x1080`) and *
 - **Delayed level streaming:** Moving quickly into a new area can occasionally outpace background level streaming until geometry finishes loading.
 - **Frame rate:** GPU-bound by the engine's Lumen, volumetric fog, and compute passes.
 
+## Improvements over upstream
+
+On top of [NightSightProductions/SH2-Recomp](https://github.com/NightSightProductions/SH2-Recomp) (`718fc0f`):
+
+- **GOG `1.0.10` offline support:** Remapped for the GOG release with Steam checks removed.
+- **Bundled FSR 4.1.1 + ANR 2× Frame Generation:** Automatic on macOS 26+ with clean MetalFX fallback on macOS 15+.
+- **Cleaner HDR & lighting:** `log`/`sqrt`/`rsqrt` domain clamping plus `NaN`/`±Inf` guards on both pixel outputs and compute texture stores.
+- **Smoother pacing & fewer stalls:** Off-thread controller haptics, streaming/GC hitch-smoothing CVars, runtime/Metal stall fixes, and main-thread AppKit deadlock fixes.
+- **Faster first launch & leaner footprint:** Parallel shader/pipeline compilation, versioned auto-pruning caches, stripped binary symbols, and memory/thermal tuning.
+
 ## Install
 
 Requires an Apple Silicon Mac (16 GB unified memory recommended), macOS 15.0+ (macOS 26.0+ for FSR 4 / frame generation), your own GOG Windows release of *SILENT HILL 2* (`1.0.10`, build `79785` — either the extracted folder or `setup_silent_hill_2_*.exe`), Apple Command Line Tools (`xcode-select --install`), Python 3, and [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) *(DirectX Shader Compiler is downloaded automatically if needed)*.

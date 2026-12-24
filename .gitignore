@@ -12,6 +12,7 @@
 !/framework
 !/src/
 !/scripts/
+!/patches/
 !/docs/
 # working notes, kept locally
 /docs/STATUS.md

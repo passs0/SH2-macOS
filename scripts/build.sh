@@ -84,6 +84,10 @@ if [[ ! -d "$ROOT/framework/runtime" ]]; then
     echo "==> Initializing Recomp-Framework submodule"
     git -C "$ROOT" submodule update --init --recursive
 fi
+if [[ -f "$ROOT/patches/framework-macos.patch" ]] && git -C "$ROOT/framework" apply --check "$ROOT/patches/framework-macos.patch" 2>/dev/null; then
+    echo "==> Applying macOS Recomp-Framework fixes"
+    git -C "$ROOT/framework" apply "$ROOT/patches/framework-macos.patch"
+fi
 
 MSC_DIR="${MSC:-$([[ -d "$ROOT/prebuilt/metal-shaderconverter/include" ]] && echo "$ROOT/prebuilt/metal-shaderconverter" || echo "/usr/local")}"
 [[ -f "$MSC_DIR/include/metal_irconverter/metal_irconverter.h" ]] || die "Metal Shader Converter was not found in $MSC_DIR (install from https://developer.apple.com/metal/shader-converter/ or set MSC=<prefix>)"

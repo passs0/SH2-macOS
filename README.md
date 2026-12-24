@@ -55,7 +55,7 @@ Measured at 1080p with **FSR 4.1.1 Balanced** (`1130x636` → `1920x1080`) and *
 Requires an Apple Silicon Mac (16 GB unified memory recommended), macOS 15.0+ (macOS 26.0+ for FSR 4 / frame generation), your own GOG Windows release of *SILENT HILL 2* (`1.0.10`, build `79785` — either the extracted folder or `setup_silent_hill_2_*.exe`), Apple Command Line Tools (`xcode-select --install`), Python 3, and [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) *(DirectX Shader Compiler is downloaded automatically if needed)*.
 
 ```zsh
-git clone --recursive https://github.com/passs0/SH2-macOS.git && cd SH2-macOS
+git clone --recursive https://github.com/passs0/sh2-macos.git && cd sh2-macos
 ./MakeSH2App.command
 ```
 

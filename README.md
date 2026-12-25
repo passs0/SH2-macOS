@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo.png" width="160" height="160" alt="SH2-macOS Icon" />
+  <img src="assets/icon_mac.png" width="160" height="160" alt="SH2-macOS Icon" />
 </p>
 
 <h1 align="center">SH2-macOS</h1>
@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshot.png" width="680" alt="SILENT HILL 2 running natively on Apple Silicon" />
+  <img src="assets/preview.png" width="680" alt="SILENT HILL 2 running natively on Apple Silicon" />
 </p>
 
 ---
